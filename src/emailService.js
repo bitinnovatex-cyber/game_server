@@ -8,12 +8,24 @@ let cachedCredentialsKey = '';
 function getCredentials() {
   const user = (process.env.EMAIL || '').trim();
   const pass = (process.env.EMAIL_PWD || '').replace(/\s+/g, '');
-  return { user, pass };
+  const webhookUrl = (process.env.EMAIL_WEBHOOK_URL || '').trim();
+  const webhookSecret = (process.env.EMAIL_WEBHOOK_SECRET || '').trim();
+  const brevoApiKey = (process.env.BREVO_API_KEY || '').trim();
+  const resendApiKey = (process.env.RESEND_API_KEY || '').trim();
+  return { user, pass, webhookUrl, webhookSecret, brevoApiKey, resendApiKey };
+}
+
+function getTransportMode() {
+  const { user, pass, webhookUrl, brevoApiKey, resendApiKey } = getCredentials();
+  if (webhookUrl && webhookUrl.startsWith('http')) return 'webhook';
+  if (brevoApiKey && user && EMAIL_REGEX.test(user)) return 'brevo';
+  if (resendApiKey) return 'resend';
+  if (user && pass && EMAIL_REGEX.test(user)) return 'smtp';
+  return 'none';
 }
 
 function isConfigured() {
-  const { user, pass } = getCredentials();
-  return Boolean(user && pass && EMAIL_REGEX.test(user));
+  return getTransportMode() !== 'none';
 }
 
 function getTransporter() {
@@ -32,6 +44,7 @@ function getTransporter() {
       host,
       port,
       secure,
+      family: 4,
       pool: true,
       maxConnections: 3,
       maxMessages: 50,
@@ -75,31 +88,171 @@ function buildBrandedHtml({ title, bodyHtml, footerNote }) {
 }
 
 async function verifyConnection() {
-  if (!isConfigured()) {
-    return { ok: false, configured: false, error: 'EMAIL or EMAIL_PWD is missing or invalid.' };
+  const mode = getTransportMode();
+  const { user, webhookUrl, webhookSecret, brevoApiKey, resendApiKey } = getCredentials();
+  if (mode === 'none') {
+    return { ok: false, configured: false, mode, error: 'No email transport configured.' };
   }
+
+  if (mode === 'webhook') {
+    try {
+      const res = await fetch(webhookUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'verify', secret: webhookSecret }),
+        signal: AbortSignal.timeout(10000)
+      });
+      if (!res.ok) {
+        return { ok: false, configured: true, mode, sender: user, error: `Webhook returned HTTP ${res.status}` };
+      }
+      return { ok: true, configured: true, mode, sender: user || 'Google Apps Script' };
+    } catch (err) {
+      return { ok: false, configured: true, mode, sender: user, error: err.message };
+    }
+  }
+
+  if (mode === 'brevo') {
+    try {
+      const res = await fetch('https://api.brevo.com/v3/account', {
+        headers: { 'api-key': brevoApiKey },
+        signal: AbortSignal.timeout(10000)
+      });
+      if (!res.ok) {
+        return { ok: false, configured: true, mode, sender: user, error: `Brevo API returned HTTP ${res.status}` };
+      }
+      return { ok: true, configured: true, mode, sender: user };
+    } catch (err) {
+      return { ok: false, configured: true, mode, sender: user, error: err.message };
+    }
+  }
+
+  if (mode === 'resend') {
+    try {
+      const res = await fetch('https://api.resend.com/domains', {
+        headers: { Authorization: `Bearer ${resendApiKey}` },
+        signal: AbortSignal.timeout(10000)
+      });
+      if (!res.ok) {
+        return { ok: false, configured: true, mode, sender: user, error: `Resend API returned HTTP ${res.status}` };
+      }
+      return { ok: true, configured: true, mode, sender: user || 'Resend' };
+    } catch (err) {
+      return { ok: false, configured: true, mode, sender: user, error: err.message };
+    }
+  }
+
   try {
     const t = getTransporter();
     await t.verify();
-    return { ok: true, configured: true, sender: getCredentials().user };
+    return { ok: true, configured: true, mode: 'smtp', sender: user };
   } catch (err) {
-    return { ok: false, configured: true, sender: getCredentials().user, error: err.message };
+    const isTimeout = /timeout|ETIMEDOUT|ECONNREFUSED|ENETUNREACH/i.test(err.message || '');
+    const hint = isTimeout
+      ? ' (Render free tier blocks outbound SMTP ports 25/465/587. Set EMAIL_WEBHOOK_URL or BREVO_API_KEY to send over HTTPS port 443.)'
+      : '';
+    return { ok: false, configured: true, mode: 'smtp', sender: user, error: `${err.message}${hint}` };
   }
 }
 
 async function sendMail({ to, bcc, subject, text, html, replyTo }) {
-  const { user } = getCredentials();
-  const t = getTransporter();
+  const mode = getTransportMode();
+  const { user, webhookUrl, webhookSecret, brevoApiKey, resendApiKey } = getCredentials();
 
-  return t.sendMail({
-    from: `"PS SkillSift" <${user}>`,
-    to,
-    bcc,
-    replyTo: replyTo || user,
-    subject,
-    text,
-    html
-  });
+  if (mode === 'webhook') {
+    const res = await fetch(webhookUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        secret: webhookSecret,
+        to,
+        bcc,
+        replyTo: replyTo || user,
+        subject,
+        text,
+        html
+      }),
+      signal: AbortSignal.timeout(15000)
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || data.error) {
+      throw new Error(data.error || `Email webhook failed with HTTP ${res.status}`);
+    }
+    return { messageId: data.messageId || `webhook-${Date.now()}` };
+  }
+
+  if (mode === 'brevo') {
+    const payload = {
+      sender: { name: 'PS SkillSift', email: user },
+      to: [{ email: to }],
+      subject,
+      htmlContent: html,
+      textContent: text
+    };
+    if (Array.isArray(bcc) && bcc.length > 0) {
+      payload.bcc = bcc.map(email => ({ email }));
+    }
+    if (replyTo) {
+      payload.replyTo = { email: replyTo };
+    }
+    const res = await fetch('https://api.brevo.com/v3/smtp/email', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'api-key': brevoApiKey
+      },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(15000)
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.message || `Brevo API failed with HTTP ${res.status}`);
+    }
+    return { messageId: data.messageId || `brevo-${Date.now()}` };
+  }
+
+  if (mode === 'resend') {
+    const fromEmail = process.env.RESEND_FROM || user || 'onboarding@resend.dev';
+    const res = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${resendApiKey}`
+      },
+      body: JSON.stringify({
+        from: `PS SkillSift <${fromEmail}>`,
+        to: [to],
+        bcc,
+        reply_to: replyTo || user,
+        subject,
+        html,
+        text
+      }),
+      signal: AbortSignal.timeout(15000)
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.message || `Resend API failed with HTTP ${res.status}`);
+    }
+    return { messageId: data.id || `resend-${Date.now()}` };
+  }
+
+  const t = getTransporter();
+  try {
+    return await t.sendMail({
+      from: `"PS SkillSift" <${user}>`,
+      to,
+      bcc,
+      replyTo: replyTo || user,
+      subject,
+      text,
+      html
+    });
+  } catch (err) {
+    if (/timeout|ETIMEDOUT|ECONNREFUSED|ENETUNREACH/i.test(err.message || '')) {
+      throw new Error(`${err.message}. Render free tier blocks SMTP ports 465/587 — set EMAIL_WEBHOOK_URL (Google Apps Script) or BREVO_API_KEY in Render env vars.`);
+    }
+    throw err;
+  }
 }
 
 function parseRecipients(input) {
@@ -313,6 +466,7 @@ async function sendSessionReportEmail({ recipients, session, players = [] }) {
 
 module.exports = {
   isConfigured,
+  getTransportMode,
   verifyConnection,
   sendMail,
   sendAdminEmail,

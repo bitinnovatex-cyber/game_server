@@ -6,9 +6,10 @@ const emailService = require('../emailService');
 const router = express.Router();
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-// 1. Check email service configuration & optional live SMTP verification
+// 1. Check email service configuration & optional live verification
 router.get('/status', requireAuth, async (req, res) => {
   const configured = emailService.isConfigured();
+  const mode = emailService.getTransportMode();
   const sender = (process.env.EMAIL || '').trim();
 
   if (req.query.verify === '1') {
@@ -18,6 +19,7 @@ router.get('/status', requireAuth, async (req, res) => {
 
   res.json({
     configured,
+    mode,
     sender: configured ? sender : ''
   });
 });
