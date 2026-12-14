@@ -12,16 +12,22 @@ const gameManager = require('./gameManager');
 const authRoutes = require('./routes/auth');
 const quizRoutes = require('./routes/quizzes');
 const sessionRoutes = require('./routes/sessions');
+const emailRoutes = require('./routes/email');
+const { createRateLimiter } = require('./middleware/rateLimit');
 
 const app = express();
+app.set('trust proxy', 1);
+app.disable('x-powered-by');
 const server = http.createServer(app);
 
-// Configure Socket.io with CORS and high-throughput optimizations for 1000+ participants
+// Configure Socket.io with CORS and high-throughput optimizations for 1000+ participants on free plan
 const io = new Server(server, {
   cors: {
     origin: '*',
     methods: ['GET', 'POST', 'PUT', 'DELETE']
   },
+  serveClient: false,
+  httpCompression: false,
   pingTimeout: 60000,
   pingInterval: 25000,
   perMessageDeflate: false, // Drastically reduces CPU overhead when broadcasting to 1000 sockets
@@ -34,8 +40,15 @@ gameManager.setIO(io);
 app.use(cors({ origin: '*' }));
 app.use(express.json({ limit: '10mb' }));
 
-// Health check
-app.get('/api/health', (req, res) => {
+// Health check (optional ?db=1 keeps Supabase awake via uptime monitor)
+app.get('/api/health', async (req, res) => {
+  if (req.query.db === '1') {
+    try {
+      await db.query('SELECT 1');
+    } catch (err) {
+      return res.status(503).json({ status: 'degraded', error: err.message });
+    }
+  }
   res.json({
     status: 'ok',
     timestamp: new Date().toISOString(),
@@ -43,10 +56,22 @@ app.get('/api/health', (req, res) => {
   });
 });
 
+// Rate limiters tuned for free-plan stability
+const authLimiter = createRateLimiter({ windowMs: 60000, max: 30, message: 'Too many auth attempts. Please wait a minute.' });
+const aiLimiter = createRateLimiter({ windowMs: 60000, max: 12, message: 'AI rate limit reached. Please wait a minute.' });
+const emailLimiter = createRateLimiter({ windowMs: 60000, max: 20, message: 'Email rate limit reached. Please wait a minute.' });
+const pinLimiter = createRateLimiter({ windowMs: 60000, max: 200, message: 'Too many PIN checks. Please try again shortly.' });
+
 // API Routes
+app.use('/api/auth/login', authLimiter);
+app.use('/api/auth/signup', authLimiter);
+app.use('/api/quizzes/generate-ai', aiLimiter);
+app.use('/api/sessions/pin', pinLimiter);
+app.use('/api/sessions/lookup', pinLimiter);
 app.use('/api/auth', authRoutes);
 app.use('/api/quizzes', quizRoutes);
 app.use('/api/sessions', sessionRoutes);
+app.use('/api/email', emailLimiter, emailRoutes);
 
 // Socket.io Real-time Handlers
 io.on('connection', (socket) => {
@@ -216,6 +241,7 @@ async function startServer() {
 }
 
 async function shutdown() {
+  await db.flushSessionPlayers().catch(() => {});
   await db.flushAnswers().catch(() => {});
   await db.pool.end().catch(() => {});
   process.exit(0);

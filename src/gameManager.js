@@ -1,3 +1,4 @@
+const crypto = require('crypto');
 const db = require('./db');
 
 class GameManager {
@@ -15,7 +16,9 @@ class GameManager {
   createGame(sessionId, data) {
     // Stop any existing timer
     if (this.games.has(sessionId)) {
+      const existing = this.games.get(sessionId);
       this.clearGameTimer(sessionId);
+      if (existing.cleanupTimer) clearTimeout(existing.cleanupTimer);
     }
 
     const game = {
@@ -30,6 +33,7 @@ class GameManager {
       introTimer: null,
       lobbyUpdateTimer: null,
       answerCountTimer: null,
+      cleanupTimer: null,
       timeLeft: 0,
       qStartTime: null,
       answerStats: [0, 0, 0, 0], // counts per color_index
@@ -188,41 +192,36 @@ class GameManager {
       return this.buildPlayerJoinState(game, player);
     }
 
-    // 2. New player: Persist player in DB
-    try {
-      const pRes = await db.query(
-        `INSERT INTO session_players (session_id, nickname, score, streak)
-         VALUES ($1, $2, 0, 0) RETURNING id`,
-        [game.id, cleanName]
-      );
-      const playerId = pRes.rows[0].id;
+    // 2. New player: Assign UUID immediately in memory & batch-persist in DB for 1000+ concurrent joins
+    const playerId = crypto.randomUUID();
+    player = {
+      id: playerId,
+      socketId: socket.id,
+      nickname: cleanName,
+      score: 0,
+      streak: 0,
+      rank: game.players.size + 1,
+      currentAnswer: null
+    };
 
-      player = {
-        id: playerId,
-        socketId: socket.id,
-        nickname: cleanName,
-        score: 0,
-        streak: 0,
-        rank: game.players.size + 1,
-        currentAnswer: null
-      };
+    game.players.set(playerId, player);
+    socket.playerId = playerId;
+    socket.sessionId = game.id;
+    socket.join(`session:${game.id}`);
+    socket.join(`session:${game.id}:participants`);
 
-      game.players.set(playerId, player);
-      socket.playerId = playerId;
-      socket.sessionId = game.id;
-      socket.join(`session:${game.id}`);
-      socket.join(`session:${game.id}:participants`);
+    db.queueSessionPlayer({
+      id: playerId,
+      sessionId: game.id,
+      nickname: cleanName
+    });
 
-      console.log(`[GameManager] New Player joined: "${cleanName}" (${playerId}) in session ${game.id}. Total: ${game.players.size}`);
+    console.log(`[GameManager] New Player joined: "${cleanName}" (${playerId}) in session ${game.id}. Total: ${game.players.size}`);
 
-      // Debounced broadcast to avoid socket storms when 1000 students join simultaneously
-      this.scheduleLobbyUpdate(game.id);
+    // Debounced broadcast to avoid socket storms when 1000 students join simultaneously
+    this.scheduleLobbyUpdate(game.id);
 
-      return this.buildPlayerJoinState(game, player);
-    } catch (err) {
-      console.error('Error adding player to db:', err.message);
-      return { success: false, error: 'Could not register player' };
-    }
+    return this.buildPlayerJoinState(game, player);
   }
 
   scheduleLobbyUpdate(sessionId) {
@@ -233,7 +232,7 @@ class GameManager {
       game.lobbyUpdateTimer = setTimeout(() => {
         game.lobbyUpdateTimer = null;
         this.broadcastLobbyUpdate(sessionId);
-      }, 250);
+      }, 350);
     }
   }
 
@@ -485,7 +484,8 @@ class GameManager {
     const correctOptions = (currentQ.options || []).filter(o => o.is_correct);
     const correctOptionIds = correctOptions.map(o => o.id);
 
-    // Flush any pending answer batches to DB
+    // Flush any pending player joins & answer batches to DB
+    await db.flushSessionPlayers().catch(() => {});
     db.flushAnswers().catch(() => {});
 
     // Compute updated ranks in memory
@@ -583,7 +583,8 @@ class GameManager {
     this.clearGameTimer(sessionId);
     game.state = 'podium';
 
-    // Final flush of any pending answers and player ranks
+    // Final flush of any pending player joins, answers and player ranks
+    await db.flushSessionPlayers().catch(() => {});
     await db.flushAnswers().catch(() => {});
     const sorted = Array.from(game.players.values()).sort((a, b) => b.score - a.score);
     sorted.forEach((p, idx) => {
@@ -613,6 +614,13 @@ class GameManager {
     } catch (err) {
       console.error('Error finalizing session in DB:', err);
     }
+
+    // Free RAM on free-plan instances 15 minutes after podium completes
+    if (game.cleanupTimer) clearTimeout(game.cleanupTimer);
+    game.cleanupTimer = setTimeout(() => {
+      this.games.delete(sessionId);
+    }, 15 * 60 * 1000);
+    if (game.cleanupTimer.unref) game.cleanupTimer.unref();
   }
 
   async kickPlayer(sessionId, playerId) {
@@ -635,7 +643,8 @@ class GameManager {
     // 2. Remove player from in-memory game state
     game.players.delete(playerId);
 
-    // 3. Delete player from DB
+    // 3. Remove from join queue if not yet flushed, and delete player from DB
+    db.removeQueuedSessionPlayer(playerId);
     db.query(`DELETE FROM session_players WHERE id = $1`, [playerId]).catch(e => {
       console.error('Error deleting kicked player from db:', e.message);
     });
@@ -668,7 +677,12 @@ class GameManager {
         clearTimeout(game.lobbyUpdateTimer);
         game.lobbyUpdateTimer = null;
       }
+      if (game.cleanupTimer) {
+        clearTimeout(game.cleanupTimer);
+        game.cleanupTimer = null;
+      }
       game.state = 'finished';
+      await db.flushSessionPlayers().catch(() => {});
       await db.flushAnswers().catch(() => {});
       this.io.to(`session:${sessionId}`).emit('game-ended');
       this.games.delete(sessionId);

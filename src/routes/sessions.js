@@ -35,7 +35,13 @@ router.get(['/pin/:pin', '/lookup/:pin'], async (req, res) => {
       });
     }
 
-    // 2. Fallback to active DB sessions
+    // Single-instance optimization: all active WebSocket games live in gameManager memory.
+    // Avoiding a PostgreSQL query on invalid PIN misses protects free-tier DB connections under high traffic.
+    if (process.env.MULTI_INSTANCE !== 'true') {
+      return res.status(404).json({ valid: false, error: 'No active quiz found with this PIN or link. Check the PIN and try again.' });
+    }
+
+    // 2. Optional multi-instance fallback to active DB sessions
     const result = await db.query(`
       SELECT s.id, s.pin, s.status,
              q.title as quiz_title,
@@ -84,6 +90,10 @@ router.get('/active', async (req, res) => {
           playerCount: memoryGame.players ? memoryGame.players.size : 0
         }
       });
+    }
+
+    if (process.env.MULTI_INSTANCE !== 'true') {
+      return res.json({ active: false });
     }
 
     const result = await db.query(`

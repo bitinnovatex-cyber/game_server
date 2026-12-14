@@ -1,6 +1,14 @@
 const jwt = require('jsonwebtoken');
 const db = require('../db');
 
+// Short-lived in-memory cache so burst AdminDashboard requests don't hammer Supabase free tier
+const userStatusCache = new Map();
+const STATUS_CACHE_TTL_MS = 30000;
+
+function invalidateUserStatusCache(userId) {
+  if (userId) userStatusCache.delete(userId);
+}
+
 async function requireAuth(req, res, next) {
   const authHeader = req.headers.authorization;
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
@@ -12,8 +20,22 @@ async function requireAuth(req, res, next) {
     const decoded = jwt.verify(token, process.env.JWT_SECRET || 'fallback_secret');
 
     if (decoded.role !== 'superadmin' && decoded.userId) {
-      const userRes = await db.query('SELECT status FROM users WHERE id = $1', [decoded.userId]);
-      if (userRes.rows.length === 0 || userRes.rows[0].status !== 'approved') {
+      const cached = userStatusCache.get(decoded.userId);
+      let status = cached && cached.expiresAt > Date.now() ? cached.status : null;
+
+      if (!status) {
+        const userRes = await db.query('SELECT status FROM users WHERE id = $1', [decoded.userId]);
+        status = userRes.rows[0]?.status || 'missing';
+        userStatusCache.set(decoded.userId, {
+          status,
+          expiresAt: Date.now() + STATUS_CACHE_TTL_MS
+        });
+        if (userStatusCache.size > 1000) {
+          userStatusCache.clear();
+        }
+      }
+
+      if (status !== 'approved') {
         return res.status(401).json({ error: 'Unauthorized: Account is no longer active or approved' });
       }
     }
@@ -32,4 +54,4 @@ function requireSuperAdmin(req, res, next) {
   next();
 }
 
-module.exports = { requireAuth, requireSuperAdmin };
+module.exports = { requireAuth, requireSuperAdmin, invalidateUserStatusCache };

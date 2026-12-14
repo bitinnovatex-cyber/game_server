@@ -25,9 +25,11 @@ const pool = new Pool({
   ssl: {
     rejectUnauthorized: false
   },
-  max: 20,
-  idleTimeoutMillis: 60000,
+  max: parseInt(process.env.DB_POOL_MAX || '10', 10),
+  min: 0,
+  idleTimeoutMillis: 30000,
   connectionTimeoutMillis: 15000,
+  statement_timeout: 15000,
   keepAlive: true,
   keepAliveInitialDelayMillis: 10000
 });
@@ -170,6 +172,67 @@ async function initDb(retries = 3) {
 // ============================================================
 // HIGH-THROUGHPUT BATCH OPERATIONS FOR 1000+ CONCURRENT USERS
 // ============================================================
+const playerJoinBuffer = [];
+let playerJoinFlushTimer = null;
+let playerJoinFlushPromise = Promise.resolve();
+
+function queueSessionPlayer(player) {
+  playerJoinBuffer.push(player);
+  if (playerJoinBuffer.length >= 50) {
+    flushSessionPlayers();
+  } else if (!playerJoinFlushTimer) {
+    playerJoinFlushTimer = setTimeout(() => {
+      playerJoinFlushTimer = null;
+      flushSessionPlayers();
+    }, 500);
+  }
+}
+
+function removeQueuedSessionPlayer(playerId) {
+  const idx = playerJoinBuffer.findIndex(p => p.id === playerId);
+  if (idx !== -1) {
+    playerJoinBuffer.splice(idx, 1);
+  }
+}
+
+function flushSessionPlayers() {
+  if (playerJoinFlushTimer) {
+    clearTimeout(playerJoinFlushTimer);
+    playerJoinFlushTimer = null;
+  }
+  if (playerJoinBuffer.length === 0) return playerJoinFlushPromise;
+
+  const batch = playerJoinBuffer.splice(0, 100);
+  const valueClauses = [];
+  const params = [];
+  let paramIdx = 1;
+
+  for (const item of batch) {
+    valueClauses.push(`($${paramIdx}::uuid, $${paramIdx + 1}::uuid, $${paramIdx + 2}, 0, 0)`);
+    params.push(item.id, item.sessionId, item.nickname);
+    paramIdx += 3;
+  }
+
+  const queryText = `
+    INSERT INTO session_players (id, session_id, nickname, score, streak)
+    VALUES ${valueClauses.join(', ')}
+    ON CONFLICT (id) DO NOTHING
+  `;
+
+  playerJoinFlushPromise = playerJoinFlushPromise
+    .then(() => safeQuery(queryText, params))
+    .catch((err) => {
+      console.error('[DB] Batch session_players insert error:', err.message);
+    })
+    .then(() => {
+      if (playerJoinBuffer.length > 0) {
+        return flushSessionPlayers();
+      }
+    });
+
+  return playerJoinFlushPromise;
+}
+
 const answerBuffer = [];
 let answerFlushTimer = null;
 
@@ -191,6 +254,9 @@ async function flushAnswers() {
     clearTimeout(answerFlushTimer);
     answerFlushTimer = null;
   }
+  // Ensure queued players exist in session_players before inserting player_answers (FK safety)
+  await flushSessionPlayers().catch(() => {});
+
   if (answerBuffer.length === 0) return;
 
   const batch = answerBuffer.splice(0, 100);
@@ -266,6 +332,9 @@ module.exports = {
   pool,
   query: safeQuery,
   initDb,
+  queueSessionPlayer,
+  removeQueuedSessionPlayer,
+  flushSessionPlayers,
   queueAnswer,
   flushAnswers,
   batchUpdateSessionPlayers

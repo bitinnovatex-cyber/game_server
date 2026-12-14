@@ -2,7 +2,8 @@ const express = require('express');
 const jwt = require('jsonwebtoken');
 const bcrypt = require('bcryptjs');
 const db = require('../db');
-const { requireAuth, requireSuperAdmin } = require('../middleware/auth');
+const emailService = require('../emailService');
+const { requireAuth, requireSuperAdmin, invalidateUserStatusCache } = require('../middleware/auth');
 
 const router = express.Router();
 
@@ -41,6 +42,9 @@ router.post('/signup', async (req, res) => {
     );
 
     const newUser = result.rows[0];
+    // Fire-and-forget confirmation & super admin alert emails
+    emailService.sendSignupEmails(newUser.email).catch(() => {});
+
     res.status(201).json({
       success: true,
       message: 'Signup successful! Your account is waiting for Super Admin approval.',
@@ -186,6 +190,9 @@ router.put('/users/:id/status', requireAuth, requireSuperAdmin, async (req, res)
     if (result.rows.length === 0) {
       return res.status(404).json({ error: 'User not found' });
     }
+
+    invalidateUserStatusCache(id);
+    emailService.sendAccountStatusEmail(result.rows[0].email, status).catch(() => {});
 
     res.json({
       success: true,
