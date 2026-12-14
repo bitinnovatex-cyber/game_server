@@ -4,6 +4,7 @@ const db = require('../db');
 const gameManager = require('../gameManager');
 
 const router = express.Router();
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 // 1. PUBLIC: Validate and lookup a live session by its 6-digit PIN or Session UUID
 router.get(['/pin/:pin', '/lookup/:pin'], async (req, res) => {
@@ -35,7 +36,6 @@ router.get(['/pin/:pin', '/lookup/:pin'], async (req, res) => {
     }
 
     // 2. Fallback to active DB sessions
-    const isSixDigit = /^\d{6}$/.test(cleanPin);
     const result = await db.query(`
       SELECT s.id, s.pin, s.status,
              q.title as quiz_title,
@@ -125,8 +125,8 @@ router.post('/launch', requireAuth, async (req, res) => {
   }
 
   const { quiz_id } = req.body;
-  if (!quiz_id) {
-    return res.status(400).json({ error: 'quiz_id is required' });
+  if (!quiz_id || !UUID_REGEX.test(quiz_id)) {
+    return res.status(400).json({ error: 'A valid quiz_id is required' });
   }
 
   try {
@@ -137,7 +137,7 @@ router.post('/launch', requireAuth, async (req, res) => {
     }
 
     const quiz = quizRes.rows[0];
-    if (quiz.user_id && quiz.user_id !== req.user.userId) {
+    if (quiz.user_id !== req.user.userId) {
       return res.status(403).json({ error: 'Unauthorized: You can only host your own quizzes.' });
     }
 
@@ -224,10 +224,29 @@ router.post('/launch', requireAuth, async (req, res) => {
 
 // 3. ADMIN: End an active session
 router.post('/:id/end', requireAuth, async (req, res) => {
+  if (req.user.role === 'superadmin') {
+    return res.status(403).json({ error: 'Super Admin has read-only access.' });
+  }
+
   const { id } = req.params;
+  if (!UUID_REGEX.test(id)) {
+    return res.status(400).json({ error: 'Invalid session ID format' });
+  }
+
   try {
+    const ownerRes = await db.query(
+      `SELECT q.user_id FROM game_sessions s JOIN quizzes q ON q.id = s.quiz_id WHERE s.id = $1`,
+      [id]
+    );
+    if (ownerRes.rows.length === 0) {
+      return res.status(404).json({ error: 'Session not found' });
+    }
+    if (ownerRes.rows[0].user_id !== req.user.userId) {
+      return res.status(403).json({ error: 'Unauthorized: You can only end your own quiz sessions.' });
+    }
+
     await db.query(`UPDATE game_sessions SET status = 'finished', ended_at = NOW() WHERE id = $1`, [id]);
-    gameManager.endGame(id);
+    await gameManager.endGame(id);
     res.json({ success: true, message: 'Session ended' });
   } catch (err) {
     console.error('Error ending session:', err);
@@ -282,9 +301,12 @@ router.get('/history', requireAuth, async (req, res) => {
 // 5. ADMIN: Get detailed report of a completed session
 router.get('/:id/report', requireAuth, async (req, res) => {
   const { id } = req.params;
+  if (!UUID_REGEX.test(id)) {
+    return res.status(400).json({ error: 'Invalid session ID format' });
+  }
   try {
     const sessionRes = await db.query(`
-      SELECT s.*, q.title as quiz_title
+      SELECT s.*, q.title as quiz_title, q.user_id as quiz_owner_id
       FROM game_sessions s
       JOIN quizzes q ON q.id = s.quiz_id
       WHERE s.id = $1
@@ -295,6 +317,9 @@ router.get('/:id/report', requireAuth, async (req, res) => {
     }
 
     const session = sessionRes.rows[0];
+    if (req.user.role !== 'superadmin' && session.quiz_owner_id !== req.user.userId) {
+      return res.status(403).json({ error: 'Unauthorized: You can only view reports for your own quizzes.' });
+    }
 
     // Players in this session ordered by score
     const playersRes = await db.query(`

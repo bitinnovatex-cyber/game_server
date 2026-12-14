@@ -27,9 +27,15 @@ class GameManager {
       state: 'lobby', // 'lobby' | 'intro' | 'question' | 'result' | 'leaderboard' | 'podium'
       players: new Map(), // playerId -> { id, socketId, nickname, score, streak, rank, currentAnswer }
       timer: null,
+      introTimer: null,
+      lobbyUpdateTimer: null,
+      answerCountTimer: null,
       timeLeft: 0,
       qStartTime: null,
-      answerStats: [0, 0, 0, 0] // counts per color_index
+      answerStats: [0, 0, 0, 0], // counts per color_index
+      lastResultData: null,
+      lastLeaderboardData: null,
+      lastPodiumData: null
     };
 
     this.games.set(sessionId, game);
@@ -63,10 +69,80 @@ class GameManager {
 
   clearGameTimer(sessionId) {
     const game = this.games.get(sessionId);
-    if (game && game.timer) {
+    if (!game) return;
+    if (game.timer) {
       clearInterval(game.timer);
       game.timer = null;
     }
+    if (game.introTimer) {
+      clearInterval(game.introTimer);
+      game.introTimer = null;
+    }
+    if (game.answerCountTimer) {
+      clearTimeout(game.answerCountTimer);
+      game.answerCountTimer = null;
+    }
+  }
+
+  buildSanitizedQuestion(game) {
+    if (game.currentQIndex < 0 || !game.questions[game.currentQIndex]) return null;
+    const currentQ = game.questions[game.currentQIndex];
+    const sanitizedOptions = (currentQ.options || []).map((o, idx) => ({
+      id: o.id,
+      option_text: o.option_text,
+      color_index: o.color_index !== undefined ? o.color_index : idx
+    }));
+    return {
+      questionIndex: game.currentQIndex,
+      totalQuestions: game.questions.length,
+      questionText: currentQ.question_text,
+      timeLimit: game.state === 'question' ? game.timeLeft : (currentQ.time_limit || 20),
+      qStartTime: game.qStartTime,
+      type: currentQ.type,
+      mediaUrl: currentQ.media_url,
+      options: sanitizedOptions
+    };
+  }
+
+  buildPlayerJoinState(game, player) {
+    let currentQData = null;
+    if ((game.state === 'question' || game.state === 'intro') && game.currentQIndex >= 0) {
+      currentQData = this.buildSanitizedQuestion(game);
+    }
+
+    let playerResult = null;
+    if (game.state === 'result' && game.lastResultData) {
+      const ans = player.currentAnswer;
+      playerResult = {
+        isCorrect: ans ? ans.isCorrect : false,
+        pointsAwarded: ans ? ans.pointsAwarded : 0,
+        totalScore: player.score,
+        streak: player.streak,
+        rank: player.rank,
+        correctOptionIds: game.lastResultData.correctOptionIds,
+        correctOptions: game.lastResultData.correctOptions
+      };
+    }
+
+    return {
+      success: true,
+      player: {
+        id: player.id,
+        nickname: player.nickname,
+        sessionId: game.id,
+        pin: game.pin
+      },
+      quizTitle: game.quiz?.title || 'Live Quiz',
+      playerCount: game.players.size,
+      gameState: game.state,
+      currentQIndex: game.currentQIndex,
+      currentQuestion: currentQData,
+      timeLeft: game.timeLeft,
+      answered: player.currentAnswer !== null,
+      resultData: playerResult,
+      leaderboardData: game.state === 'leaderboard' ? game.lastLeaderboardData : null,
+      podiumData: game.state === 'podium' ? game.lastPodiumData : null
+    };
   }
 
   async addPlayer(sessionId, socket, nickname, existingPlayerId = null) {
@@ -109,38 +185,7 @@ class GameManager {
       socket.join(`session:${game.id}`);
       socket.join(`session:${game.id}:participants`);
 
-      // Build current question payload if mid-game
-      let currentQData = null;
-      if (game.state === 'question' && game.currentQIndex >= 0) {
-        const currentQ = game.questions[game.currentQIndex];
-        const sanitizedOptions = (currentQ.options || []).map((o, idx) => ({
-          id: o.id,
-          option_text: o.option_text,
-          color_index: o.color_index !== undefined ? o.color_index : idx
-        }));
-        currentQData = {
-          questionIndex: game.currentQIndex,
-          totalQuestions: game.questions.length,
-          questionText: currentQ.question_text,
-          timeLimit: game.timeLeft,
-          options: sanitizedOptions
-        };
-      }
-
-      return {
-        success: true,
-        player: {
-          id: player.id,
-          nickname: player.nickname,
-          sessionId: game.id,
-          pin: game.pin
-        },
-        gameState: game.state,
-        currentQIndex: game.currentQIndex,
-        currentQuestion: currentQData,
-        timeLeft: game.timeLeft,
-        answered: player.currentAnswer !== null
-      };
+      return this.buildPlayerJoinState(game, player);
     }
 
     // 2. New player: Persist player in DB
@@ -173,17 +218,7 @@ class GameManager {
       // Debounced broadcast to avoid socket storms when 1000 students join simultaneously
       this.scheduleLobbyUpdate(game.id);
 
-      return {
-        success: true,
-        player: {
-          id: playerId,
-          nickname: cleanName,
-          sessionId: game.id,
-          pin: game.pin
-        },
-        gameState: game.state,
-        currentQIndex: game.currentQIndex
-      };
+      return this.buildPlayerJoinState(game, player);
     } catch (err) {
       console.error('Error adding player to db:', err.message);
       return { success: false, error: 'Could not register player' };
@@ -275,11 +310,12 @@ class GameManager {
     });
 
     let introSeconds = 3;
-    const introInterval = setInterval(() => {
+    game.introTimer = setInterval(() => {
       introSeconds -= 1;
       this.io.to(`session:${sessionId}`).emit('intro-tick', { timeLeft: introSeconds });
       if (introSeconds <= 0) {
-        clearInterval(introInterval);
+        clearInterval(game.introTimer);
+        game.introTimer = null;
         this.launchQuestion(sessionId);
       }
     }, 1000);
@@ -287,7 +323,7 @@ class GameManager {
 
   launchQuestion(sessionId) {
     const game = this.games.get(sessionId);
-    if (!game) return;
+    if (!game || game.state !== 'intro') return;
 
     const currentQ = game.questions[game.currentQIndex];
     game.state = 'question';
@@ -368,23 +404,29 @@ class GameManager {
     const currentQ = game.questions[game.currentQIndex];
     const timeTakenMs = Math.max(0, Date.now() - game.qStartTime);
     const chosenOption = (currentQ.options || []).find(o => o.id === optionId);
+    if (!chosenOption) {
+      return { success: false, error: 'Invalid option selected' };
+    }
 
-    const isCorrect = chosenOption ? !!chosenOption.is_correct : false;
+    const isCorrect = !!chosenOption.is_correct;
     let pointsAwarded = 0;
 
     if (isCorrect) {
-      const timeLimitMs = (currentQ.time_limit || 20) * 1000;
-      // PS SkillSift speed formula: fast answer yields close to full points
-      const speedFactor = Math.max(0.5, 1 - (timeTakenMs / (timeLimitMs * 2)));
-      const basePoints = currentQ.points || 1000;
-      pointsAwarded = Math.round(basePoints * speedFactor);
-
-      // Streak multiplier bonus
+      const basePoints = Number.isFinite(Number(currentQ.points)) ? Number(currentQ.points) : 1000;
       player.streak = (player.streak || 0) + 1;
-      if (player.streak > 1) {
-        pointsAwarded += Math.min(player.streak * 50, 500);
+
+      if (basePoints > 0) {
+        const timeLimitMs = (currentQ.time_limit || 20) * 1000;
+        // PS SkillSift speed formula: fast answer yields close to full points
+        const speedFactor = Math.max(0.5, 1 - (timeTakenMs / (timeLimitMs * 2)));
+        pointsAwarded = Math.round(basePoints * speedFactor);
+
+        // Streak multiplier bonus
+        if (player.streak > 1) {
+          pointsAwarded += Math.min(player.streak * 50, 500);
+        }
+        player.score = (player.score || 0) + pointsAwarded;
       }
-      player.score = (player.score || 0) + pointsAwarded;
     } else {
       player.streak = 0;
     }
@@ -457,11 +499,14 @@ class GameManager {
       console.error('Batch update players error:', e.message);
     });
 
-    // Broadcast result overview to Host and participants
-    this.io.to(`session:${sessionId}`).emit('question-result', {
+    const resultPayload = {
       questionIndex: game.currentQIndex,
       correctOptionIds,
-      correctOptions,
+      correctOptions: correctOptions.map(o => ({
+        id: o.id,
+        option_text: o.option_text,
+        color_index: o.color_index
+      })),
       answerStats: game.answerStats,
       questionText: currentQ.question_text,
       options: (currentQ.options || []).map((o, idx) => ({
@@ -470,7 +515,11 @@ class GameManager {
         color_index: o.color_index !== undefined ? o.color_index : idx,
         is_correct: !!o.is_correct
       }))
-    });
+    };
+    game.lastResultData = resultPayload;
+
+    // Broadcast result overview to Host and participants
+    this.io.to(`session:${sessionId}`).emit('question-result', resultPayload);
 
     // Stream individualized results to players in chunks so Node's event loop stays responsive
     const playerArray = sortedPlayers;
@@ -518,10 +567,13 @@ class GameManager {
         rank: p.rank
       }));
 
-    this.io.to(`session:${sessionId}`).emit('show-leaderboard', {
+    const leaderboardPayload = {
       leaderboard: sorted,
       isLastQuestion: game.currentQIndex >= game.questions.length - 1
-    });
+    };
+    game.lastLeaderboardData = sorted;
+
+    this.io.to(`session:${sessionId}`).emit('show-leaderboard', leaderboardPayload);
   }
 
   async showPodium(sessionId) {
@@ -534,6 +586,9 @@ class GameManager {
     // Final flush of any pending answers and player ranks
     await db.flushAnswers().catch(() => {});
     const sorted = Array.from(game.players.values()).sort((a, b) => b.score - a.score);
+    sorted.forEach((p, idx) => {
+      p.rank = idx + 1;
+    });
     await db.batchUpdateSessionPlayers(sorted).catch(() => {});
 
     const podium = sorted.slice(0, 3).map((p, idx) => ({
@@ -543,11 +598,14 @@ class GameManager {
       place: idx + 1
     }));
 
-    this.io.to(`session:${sessionId}`).emit('game-podium', {
+    const podiumPayload = {
       podium,
       totalPlayers: game.players.size,
       quizTitle: game.quiz.title
-    });
+    };
+    game.lastPodiumData = podiumPayload;
+
+    this.io.to(`session:${sessionId}`).emit('game-podium', podiumPayload);
 
     // Mark session completed in DB
     try {
@@ -571,6 +629,7 @@ class GameManager {
     if (sock) {
       sock.emit('player-kicked', { message: 'You have been removed from this game by the host.' });
       sock.leave(`session:${sessionId}`);
+      sock.leave(`session:${sessionId}:participants`);
     }
 
     // 2. Remove player from in-memory game state
@@ -588,7 +647,7 @@ class GameManager {
     if (game.state === 'question') {
       const answeredCount = this.getAnsweredCount(game);
       const totalPlayers = game.players.size;
-      this.io.to(`session:${sessionId}`).emit('answer-count-update', {
+      this.io.to(`session:${sessionId}:host`).emit('answer-count-update', {
         answeredCount,
         totalPlayers
       });
@@ -601,11 +660,16 @@ class GameManager {
     return { success: true, kickedPlayerId: playerId };
   }
 
-  endGame(sessionId) {
+  async endGame(sessionId) {
     this.clearGameTimer(sessionId);
     const game = this.games.get(sessionId);
     if (game) {
+      if (game.lobbyUpdateTimer) {
+        clearTimeout(game.lobbyUpdateTimer);
+        game.lobbyUpdateTimer = null;
+      }
       game.state = 'finished';
+      await db.flushAnswers().catch(() => {});
       this.io.to(`session:${sessionId}`).emit('game-ended');
       this.games.delete(sessionId);
     }

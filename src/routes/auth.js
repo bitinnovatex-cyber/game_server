@@ -6,13 +6,16 @@ const { requireAuth, requireSuperAdmin } = require('../middleware/auth');
 
 const router = express.Router();
 
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
 // 1. PUBLIC: User/Admin Signup
 router.post('/signup', async (req, res) => {
   try {
     const { email, password } = req.body;
 
-    if (!email || !email.trim()) {
-      return res.status(400).json({ error: 'Email address is required' });
+    if (!email || !email.trim() || !EMAIL_REGEX.test(email.trim())) {
+      return res.status(400).json({ error: 'A valid email address is required' });
     }
     if (!password || password.length < 6) {
       return res.status(400).json({ error: 'Password must be at least 6 characters' });
@@ -163,6 +166,10 @@ router.put('/users/:id/status', requireAuth, requireSuperAdmin, async (req, res)
   try {
     const { id } = req.params;
     const { status } = req.body;
+
+    if (!UUID_REGEX.test(id)) {
+      return res.status(400).json({ error: 'Invalid user ID format' });
+    }
 
     if (!['approved', 'rejected', 'pending'].includes(status)) {
       return res.status(400).json({ error: 'Invalid status. Must be approved, rejected, or pending' });

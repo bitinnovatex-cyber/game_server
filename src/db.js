@@ -2,21 +2,26 @@ const { Pool } = require('pg');
 const path = require('path');
 require('dotenv').config({ path: path.join(__dirname, '..', '.env') });
 
-// Use pooler host if configured for reliable IPv4 connections
+// Use DATABASE_URL if provided, otherwise use pooler/direct host settings
+const connectionString = process.env.DATABASE_URL;
 const host = process.env.POOLER_HOST || process.env.host;
 const user = process.env.POOLER_USER || process.env.user;
 const port = parseInt(process.env.DB_PORT || process.env.db_port || '5432', 10);
 const database = process.env.database || 'postgres';
 const password = process.env.password;
 
-console.log(`[DB] Initializing PostgreSQL pool to ${host}:${port} as ${user}...`);
+console.log(
+  connectionString
+    ? '[DB] Initializing PostgreSQL pool via DATABASE_URL...'
+    : `[DB] Initializing PostgreSQL pool to ${host}:${port} as ${user}...`
+);
+
+const poolConfig = connectionString
+  ? { connectionString }
+  : { host, port, database, user, password };
 
 const pool = new Pool({
-  host,
-  port,
-  database,
-  user,
-  password,
+  ...poolConfig,
   ssl: {
     rejectUnauthorized: false
   },
@@ -35,7 +40,13 @@ async function safeQuery(text, params) {
   try {
     return await pool.query(text, params);
   } catch (err) {
-    if (err.message && (err.message.includes('Connection terminated') || err.message.includes('timeout'))) {
+    const msg = err.message || '';
+    if (
+      err.code === 'ECONNRESET' ||
+      msg.includes('Connection terminated') ||
+      msg.includes('timeout') ||
+      msg.includes('ECONNRESET')
+    ) {
       console.warn('[DB] Connection dropped, retrying query once...');
       return await pool.query(text, params);
     }
@@ -43,15 +54,25 @@ async function safeQuery(text, params) {
   }
 }
 
-async function initDb() {
-  const client = await pool.connect();
+async function initDb(retries = 3) {
+  let client;
+  for (let attempt = 1; attempt <= retries; attempt++) {
+    try {
+      client = await pool.connect();
+      break;
+    } catch (err) {
+      console.warn(`[DB] Connection attempt ${attempt}/${retries} failed:`, err.message);
+      if (attempt === retries) throw err;
+      await new Promise(resolve => setTimeout(resolve, 1500 * attempt));
+    }
+  }
   try {
     console.log('[DB] Running database migrations & schema setup...');
-    
-    // Enable uuid extension if available
-    await client.query(`CREATE EXTENSION IF NOT EXISTS "uuid-ossp";`);
 
-    // 0. Users table (Multi-admin & Super Admin accounts)
+    // Enable uuid extension if available
+    await client.query(`CREATE EXTENSION IF NOT EXISTS "uuid-ossp";`).catch(() => {});
+
+    // Run all table, column, and index migrations in a single round-trip for fast startup
     await client.query(`
       CREATE TABLE IF NOT EXISTS users (
         id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -62,10 +83,7 @@ async function initDb() {
         created_at TIMESTAMPTZ DEFAULT NOW(),
         updated_at TIMESTAMPTZ DEFAULT NOW()
       );
-    `);
 
-    // 1. Quizzes table
-    await client.query(`
       CREATE TABLE IF NOT EXISTS quizzes (
         id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
         user_id UUID REFERENCES users(id) ON DELETE SET NULL,
@@ -75,15 +93,9 @@ async function initDb() {
         created_at TIMESTAMPTZ DEFAULT NOW(),
         updated_at TIMESTAMPTZ DEFAULT NOW()
       );
-    `);
 
-    // Ensure user_id column exists on quizzes if table was created previously
-    await client.query(`
       ALTER TABLE quizzes ADD COLUMN IF NOT EXISTS user_id UUID REFERENCES users(id) ON DELETE SET NULL;
-    `);
 
-    // 2. Questions table
-    await client.query(`
       CREATE TABLE IF NOT EXISTS questions (
         id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
         quiz_id UUID NOT NULL REFERENCES quizzes(id) ON DELETE CASCADE,
@@ -95,10 +107,7 @@ async function initDb() {
         media_url TEXT,
         created_at TIMESTAMPTZ DEFAULT NOW()
       );
-    `);
 
-    // 3. Options table
-    await client.query(`
       CREATE TABLE IF NOT EXISTS options (
         id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
         question_id UUID NOT NULL REFERENCES questions(id) ON DELETE CASCADE,
@@ -106,10 +115,7 @@ async function initDb() {
         is_correct BOOLEAN DEFAULT false,
         color_index INT NOT NULL
       );
-    `);
 
-    // 4. Game sessions table
-    await client.query(`
       CREATE TABLE IF NOT EXISTS game_sessions (
         id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
         quiz_id UUID NOT NULL REFERENCES quizzes(id) ON DELETE CASCADE,
@@ -119,10 +125,7 @@ async function initDb() {
         started_at TIMESTAMPTZ DEFAULT NOW(),
         ended_at TIMESTAMPTZ
       );
-    `);
 
-    // 5. Session players table
-    await client.query(`
       CREATE TABLE IF NOT EXISTS session_players (
         id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
         session_id UUID NOT NULL REFERENCES game_sessions(id) ON DELETE CASCADE,
@@ -132,10 +135,7 @@ async function initDb() {
         rank INT DEFAULT 0,
         joined_at TIMESTAMPTZ DEFAULT NOW()
       );
-    `);
 
-    // 6. Player answers table (detailed history tracking with foreign keys as requested)
-    await client.query(`
       CREATE TABLE IF NOT EXISTS player_answers (
         id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
         session_id UUID NOT NULL REFERENCES game_sessions(id) ON DELETE CASCADE,
@@ -147,17 +147,16 @@ async function initDb() {
         points_awarded INT DEFAULT 0,
         answered_at TIMESTAMPTZ DEFAULT NOW()
       );
-    `);
 
-    // Create helpful indices
-    await client.query(`CREATE INDEX IF NOT EXISTS idx_users_email ON users(email);`);
-    await client.query(`CREATE INDEX IF NOT EXISTS idx_users_status ON users(status);`);
-    await client.query(`CREATE INDEX IF NOT EXISTS idx_quizzes_user_id ON quizzes(user_id);`);
-    await client.query(`CREATE INDEX IF NOT EXISTS idx_questions_quiz_id ON questions(quiz_id);`);
-    await client.query(`CREATE INDEX IF NOT EXISTS idx_options_question_id ON options(question_id);`);
-    await client.query(`CREATE INDEX IF NOT EXISTS idx_sessions_status ON game_sessions(status);`);
-    await client.query(`CREATE INDEX IF NOT EXISTS idx_player_answers_session ON player_answers(session_id);`);
-    await client.query(`CREATE INDEX IF NOT EXISTS idx_player_answers_player ON player_answers(player_id);`);
+      CREATE INDEX IF NOT EXISTS idx_users_email ON users(email);
+      CREATE INDEX IF NOT EXISTS idx_users_status ON users(status);
+      CREATE INDEX IF NOT EXISTS idx_quizzes_user_id ON quizzes(user_id);
+      CREATE INDEX IF NOT EXISTS idx_questions_quiz_id ON questions(quiz_id);
+      CREATE INDEX IF NOT EXISTS idx_options_question_id ON options(question_id);
+      CREATE INDEX IF NOT EXISTS idx_sessions_status ON game_sessions(status);
+      CREATE INDEX IF NOT EXISTS idx_player_answers_session ON player_answers(session_id);
+      CREATE INDEX IF NOT EXISTS idx_player_answers_player ON player_answers(player_id);
+    `);
 
     console.log('[DB] Database schema and tables verified successfully!');
   } catch (err) {

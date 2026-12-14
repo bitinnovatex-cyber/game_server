@@ -3,6 +3,49 @@ const { requireAuth } = require('../middleware/auth');
 const db = require('../db');
 
 const router = express.Router();
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function parsePoints(val) {
+  if (val === undefined || val === null || val === '') return 1000;
+  const num = Number(val);
+  return Number.isFinite(num) && num >= 0 ? Math.round(num) : 1000;
+}
+
+function parseTimeLimit(val) {
+  const num = parseInt(val, 10);
+  return Number.isFinite(num) && num > 0 ? num : 20;
+}
+
+async function insertQuestionsAndOptions(client, quizId, questions) {
+  for (let i = 0; i < questions.length; i++) {
+    const q = questions[i];
+    const qRes = await client.query(
+      `INSERT INTO questions (quiz_id, question_text, type, time_limit, points, slide_order, media_url)
+       VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id`,
+      [
+        quizId,
+        q.question_text || 'Untitled Question',
+        q.type || 'quiz_4',
+        parseTimeLimit(q.time_limit),
+        parsePoints(q.points),
+        i,
+        q.media_url || ''
+      ]
+    );
+    const questionId = qRes.rows[0].id;
+
+    const opts = Array.isArray(q.options) ? q.options : [];
+    for (let j = 0; j < opts.length; j++) {
+      const opt = opts[j];
+      const colorIndex = Number.isInteger(opt.color_index) ? opt.color_index : j;
+      await client.query(
+        `INSERT INTO options (question_id, option_text, is_correct, color_index)
+         VALUES ($1, $2, $3, $4)`,
+        [questionId, opt.option_text || '', !!opt.is_correct, colorIndex]
+      );
+    }
+  }
+}
 
 // 1. Get all quizzes
 router.get('/', requireAuth, async (req, res) => {
@@ -38,6 +81,9 @@ router.get('/', requireAuth, async (req, res) => {
 // 2. Get single quiz with all slides and options
 router.get('/:id', requireAuth, async (req, res) => {
   const { id } = req.params;
+  if (!UUID_REGEX.test(id)) {
+    return res.status(400).json({ error: 'Invalid quiz ID format' });
+  }
   try {
     let quizResult;
     if (req.user.role === 'superadmin') {
@@ -115,33 +161,7 @@ router.post('/', requireAuth, async (req, res) => {
     const newQuiz = quizRes.rows[0];
 
     // Insert questions and options
-    for (let i = 0; i < questions.length; i++) {
-      const q = questions[i];
-      const qRes = await client.query(
-        `INSERT INTO questions (quiz_id, question_text, type, time_limit, points, slide_order, media_url)
-         VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id`,
-        [
-          newQuiz.id,
-          q.question_text || 'Untitled Question',
-          q.type || 'quiz_4',
-          q.time_limit || 20,
-          q.points || 1000,
-          i,
-          q.media_url || ''
-        ]
-      );
-      const questionId = qRes.rows[0].id;
-
-      const opts = q.options || [];
-      for (let j = 0; j < opts.length; j++) {
-        const opt = opts[j];
-        await client.query(
-          `INSERT INTO options (question_id, option_text, is_correct, color_index)
-           VALUES ($1, $2, $3, $4)`,
-          [questionId, opt.option_text || '', !!opt.is_correct, j]
-        );
-      }
-    }
+    await insertQuestionsAndOptions(client, newQuiz.id, Array.isArray(questions) ? questions : []);
 
     await client.query('COMMIT');
     res.status(201).json({ success: true, quiz: newQuiz });
@@ -161,6 +181,9 @@ router.put('/:id', requireAuth, async (req, res) => {
   }
 
   const { id } = req.params;
+  if (!UUID_REGEX.test(id)) {
+    return res.status(400).json({ error: 'Invalid quiz ID format' });
+  }
   const { title, description, cover_image, questions = [] } = req.body;
 
   if (!title || !title.trim()) {
@@ -172,7 +195,7 @@ router.put('/:id', requireAuth, async (req, res) => {
   if (checkOwner.rows.length === 0) {
     return res.status(404).json({ error: 'Quiz not found' });
   }
-  if (checkOwner.rows[0].user_id && checkOwner.rows[0].user_id !== req.user.userId) {
+  if (checkOwner.rows[0].user_id !== req.user.userId) {
     return res.status(403).json({ error: 'Unauthorized: You can only edit your own quizzes.' });
   }
 
@@ -182,7 +205,7 @@ router.put('/:id', requireAuth, async (req, res) => {
 
     await client.query(
       `UPDATE quizzes SET title = $1, description = $2, cover_image = $3, updated_at = NOW()
-       WHERE id = $4 AND (user_id = $5 OR user_id IS NULL)`,
+       WHERE id = $4 AND user_id = $5`,
       [title.trim(), description || '', cover_image || '', id, req.user.userId]
     );
 
@@ -190,33 +213,7 @@ router.put('/:id', requireAuth, async (req, res) => {
     await client.query('DELETE FROM questions WHERE quiz_id = $1', [id]);
 
     // Reinsert updated questions & options
-    for (let i = 0; i < questions.length; i++) {
-      const q = questions[i];
-      const qRes = await client.query(
-        `INSERT INTO questions (quiz_id, question_text, type, time_limit, points, slide_order, media_url)
-         VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id`,
-        [
-          id,
-          q.question_text || 'Untitled Question',
-          q.type || 'quiz_4',
-          q.time_limit || 20,
-          q.points || 1000,
-          i,
-          q.media_url || ''
-        ]
-      );
-      const questionId = qRes.rows[0].id;
-
-      const opts = q.options || [];
-      for (let j = 0; j < opts.length; j++) {
-        const opt = opts[j];
-        await client.query(
-          `INSERT INTO options (question_id, option_text, is_correct, color_index)
-           VALUES ($1, $2, $3, $4)`,
-          [questionId, opt.option_text || '', !!opt.is_correct, j]
-        );
-      }
-    }
+    await insertQuestionsAndOptions(client, id, Array.isArray(questions) ? questions : []);
 
     await client.query('COMMIT');
     res.json({ success: true, message: 'Quiz updated successfully' });
@@ -236,12 +233,15 @@ router.delete('/:id', requireAuth, async (req, res) => {
   }
 
   const { id } = req.params;
+  if (!UUID_REGEX.test(id)) {
+    return res.status(400).json({ error: 'Invalid quiz ID format' });
+  }
   try {
     const checkOwner = await db.query('SELECT user_id FROM quizzes WHERE id = $1', [id]);
     if (checkOwner.rows.length === 0) {
       return res.status(404).json({ error: 'Quiz not found' });
     }
-    if (checkOwner.rows[0].user_id && checkOwner.rows[0].user_id !== req.user.userId) {
+    if (checkOwner.rows[0].user_id !== req.user.userId) {
       return res.status(403).json({ error: 'Unauthorized: You can only delete your own quizzes.' });
     }
 
@@ -291,25 +291,13 @@ Rules:
 - Make the questions fun, educational, and clear.`;
 
   try {
-    // Use gemini-3.5-flash-lite (fast & lightweight)
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=${apiKey}`;
-    
-    let aiRes = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        contents: [{ parts: [{ text: prompt }] }],
-        generationConfig: {
-          temperature: 0.7,
-          responseMimeType: 'application/json'
-        }
-      })
-    });
+    const models = ['gemini-2.5-flash-lite', 'gemini-2.5-flash', 'gemini-flash-lite-latest'];
+    let aiRes = null;
+    let lastErrText = '';
 
-    if (!aiRes.ok) {
-      // Fallback to gemini-flash-lite-latest
-      const fallbackUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-lite-latest:generateContent?key=${apiKey}`;
-      aiRes = await fetch(fallbackUrl, {
+    for (const model of models) {
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
+      aiRes = await fetch(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -320,11 +308,12 @@ Rules:
           }
         })
       });
+      if (aiRes.ok) break;
+      lastErrText = await aiRes.text();
     }
 
-    if (!aiRes.ok) {
-      const errData = await aiRes.text();
-      console.error('Gemini API call failed:', errData);
+    if (!aiRes || !aiRes.ok) {
+      console.error('Gemini API call failed:', lastErrText);
       return res.status(502).json({ error: 'AI generation service failed. Check API key.' });
     }
 
@@ -338,15 +327,38 @@ Rules:
     text = text.trim();
     if (text.startsWith('```json')) {
       text = text.substring(7);
-    }
-    if (text.startsWith('```')) {
+    } else if (text.startsWith('```')) {
       text = text.substring(3);
     }
     if (text.endsWith('```')) {
       text = text.substring(0, text.length - 3);
     }
 
-    const questions = JSON.parse(text.trim());
+    const parsed = JSON.parse(text.trim());
+    const rawQuestions = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.questions) ? parsed.questions : []);
+
+    const qType = type === 'quiz_2' ? 'quiz_2' : 'quiz_4';
+    const questions = rawQuestions.map((q) => {
+      const rawOpts = Array.isArray(q.options) ? q.options : [];
+      const expectedLen = qType === 'quiz_2' ? 2 : 4;
+      const normalizedOpts = rawOpts.slice(0, expectedLen).map((o, idx) => ({
+        option_text: String(o.option_text || (qType === 'quiz_2' ? (idx === 0 ? 'True' : 'False') : `Choice ${idx + 1}`)),
+        is_correct: !!o.is_correct,
+        color_index: Number.isInteger(o.color_index) ? o.color_index : (qType === 'quiz_2' ? (idx === 0 ? 1 : 0) : idx)
+      }));
+      if (normalizedOpts.length > 0 && !normalizedOpts.some(o => o.is_correct)) {
+        normalizedOpts[0].is_correct = true;
+      }
+      return {
+        question_text: String(q.question_text || 'Untitled Question'),
+        type: qType,
+        time_limit: parseTimeLimit(q.time_limit),
+        points: parsePoints(q.points),
+        media_url: '',
+        options: normalizedOpts
+      };
+    });
+
     res.json({ success: true, questions });
   } catch (err) {
     console.error('Error generating AI questions:', err);
