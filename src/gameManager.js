@@ -107,6 +107,7 @@ class GameManager {
       socket.playerId = player.id;
       socket.sessionId = game.id;
       socket.join(`session:${game.id}`);
+      socket.join(`session:${game.id}:participants`);
 
       // Build current question payload if mid-game
       let currentQData = null;
@@ -165,11 +166,12 @@ class GameManager {
       socket.playerId = playerId;
       socket.sessionId = game.id;
       socket.join(`session:${game.id}`);
+      socket.join(`session:${game.id}:participants`);
 
       console.log(`[GameManager] New Player joined: "${cleanName}" (${playerId}) in session ${game.id}. Total: ${game.players.size}`);
 
-      // Broadcast updated roster to host and lobby
-      this.broadcastLobbyUpdate(game.id);
+      // Debounced broadcast to avoid socket storms when 1000 students join simultaneously
+      this.scheduleLobbyUpdate(game.id);
 
       return {
         success: true,
@@ -188,19 +190,43 @@ class GameManager {
     }
   }
 
+  scheduleLobbyUpdate(sessionId) {
+    const game = this.games.get(sessionId);
+    if (!game) return;
+
+    if (!game.lobbyUpdateTimer) {
+      game.lobbyUpdateTimer = setTimeout(() => {
+        game.lobbyUpdateTimer = null;
+        this.broadcastLobbyUpdate(sessionId);
+      }, 250);
+    }
+  }
+
   broadcastLobbyUpdate(sessionId) {
     const game = this.games.get(sessionId);
     if (!game) return;
 
+    const totalCount = game.players.size;
+
+    // Send full players list (or top 100 recent) ONLY to the host
     const playerList = Array.from(game.players.values()).map(p => ({
       id: p.id,
       nickname: p.nickname,
       score: p.score
     }));
 
-    this.io.to(`session:${sessionId}`).emit('lobby-update', {
-      playerCount: playerList.length,
+    // Host receives the full roster
+    this.io.to(`session:${sessionId}:host`).emit('lobby-update', {
+      playerCount: totalCount,
       players: playerList,
+      state: game.state,
+      quizTitle: game.quiz.title,
+      pin: game.pin
+    });
+
+    // Participants ONLY receive count to save massive bandwidth for 1000 users
+    this.io.to(`session:${sessionId}:participants`).emit('lobby-update', {
+      playerCount: totalCount,
       state: game.state,
       quizTitle: game.quiz.title,
       pin: game.pin
@@ -281,6 +307,7 @@ class GameManager {
       totalQuestions: game.questions.length,
       questionText: currentQ.question_text,
       timeLimit: game.timeLeft,
+      qStartTime: game.qStartTime,
       type: currentQ.type,
       mediaUrl: currentQ.media_url,
       options: sanitizedOptions
@@ -308,6 +335,19 @@ class GameManager {
       if (p.currentAnswer !== null) count++;
     });
     return count;
+  }
+
+  notifyHostAnswerCount(sessionId, game) {
+    if (!game || game.answerCountTimer) return;
+    game.answerCountTimer = setTimeout(() => {
+      game.answerCountTimer = null;
+      const answeredCount = this.getAnsweredCount(game);
+      const totalPlayers = game.players.size;
+      this.io.to(`session:${sessionId}:host`).emit('answer-count-update', {
+        answeredCount,
+        totalPlayers
+      });
+    }, 150);
   }
 
   async submitAnswer(sessionId, playerId, optionId) {
@@ -363,22 +403,22 @@ class GameManager {
       pointsAwarded
     };
 
-    // Async record answer in DB without blocking the socket loop
-    db.query(`
-      INSERT INTO player_answers (session_id, player_id, question_id, option_id, is_correct, time_taken_ms, points_awarded)
-      VALUES ($1, $2, $3, $4, $5, $6, $7)
-    `, [sessionId, playerId, currentQ.id, optionId, isCorrect, timeTakenMs, pointsAwarded]).catch(e => {
-      console.error('Async DB answer save error:', e.message);
+    // High-performance batch queue for answer DB persistence (avoids connection pool exhaustion)
+    db.queueAnswer({
+      sessionId,
+      playerId,
+      questionId: currentQ.id,
+      optionId,
+      isCorrect,
+      timeTakenMs,
+      pointsAwarded
     });
 
     const answeredCount = this.getAnsweredCount(game);
     const totalPlayers = game.players.size;
 
-    // Notify host with updated answer count
-    this.io.to(`session:${sessionId}`).emit('answer-count-update', {
-      answeredCount,
-      totalPlayers
-    });
+    // Send answer update ONLY to host with 150ms debounce (eliminates up to 1,000,000 redundant messages!)
+    this.notifyHostAnswerCount(sessionId, game);
 
     // Check if ALL players have answered -> auto finish
     if (answeredCount >= totalPlayers && totalPlayers > 0) {
@@ -403,17 +443,21 @@ class GameManager {
     const correctOptions = (currentQ.options || []).filter(o => o.is_correct);
     const correctOptionIds = correctOptions.map(o => o.id);
 
-    // Compute updated ranks
+    // Flush any pending answer batches to DB
+    db.flushAnswers().catch(() => {});
+
+    // Compute updated ranks in memory
     const sortedPlayers = Array.from(game.players.values()).sort((a, b) => b.score - a.score);
     sortedPlayers.forEach((p, idx) => {
       p.rank = idx + 1;
-      // Persist score & streak in DB
-      db.query(`UPDATE session_players SET score = $1, streak = $2, rank = $3 WHERE id = $4`,
-        [p.score, p.streak, p.rank, p.id]
-      ).catch(() => {});
     });
 
-    // Broadcast result overview to Host
+    // Batch update scores in DB in one efficient query
+    db.batchUpdateSessionPlayers(sortedPlayers).catch(e => {
+      console.error('Batch update players error:', e.message);
+    });
+
+    // Broadcast result overview to Host and participants
     this.io.to(`session:${sessionId}`).emit('question-result', {
       questionIndex: game.currentQIndex,
       correctOptionIds,
@@ -428,22 +472,33 @@ class GameManager {
       }))
     });
 
-    // Send individualized results to each player socket
-    game.players.forEach(p => {
-      const sock = this.io.sockets.sockets.get(p.socketId);
-      if (sock) {
-        const ans = p.currentAnswer;
-        sock.emit('player-question-result', {
-          isCorrect: ans ? ans.isCorrect : false,
-          pointsAwarded: ans ? ans.pointsAwarded : 0,
-          totalScore: p.score,
-          streak: p.streak,
-          rank: p.rank,
-          correctOptionIds,
-          correctOptions: correctOptions.map(o => ({ id: o.id, option_text: o.option_text }))
-        });
+    // Stream individualized results to players in chunks so Node's event loop stays responsive
+    const playerArray = sortedPlayers;
+    const chunkSize = 100;
+    let pIdx = 0;
+    const sendResultChunks = () => {
+      const end = Math.min(pIdx + chunkSize, playerArray.length);
+      for (; pIdx < end; pIdx++) {
+        const p = playerArray[pIdx];
+        const sock = this.io.sockets.sockets.get(p.socketId);
+        if (sock) {
+          const ans = p.currentAnswer;
+          sock.emit('player-question-result', {
+            isCorrect: ans ? ans.isCorrect : false,
+            pointsAwarded: ans ? ans.pointsAwarded : 0,
+            totalScore: p.score,
+            streak: p.streak,
+            rank: p.rank,
+            correctOptionIds,
+            correctOptions: correctOptions.map(o => ({ id: o.id, option_text: o.option_text }))
+          });
+        }
       }
-    });
+      if (pIdx < playerArray.length) {
+        setImmediate(sendResultChunks);
+      }
+    };
+    sendResultChunks();
   }
 
   showLeaderboard(sessionId) {
@@ -476,15 +531,17 @@ class GameManager {
     this.clearGameTimer(sessionId);
     game.state = 'podium';
 
-    const podium = Array.from(game.players.values())
-      .sort((a, b) => b.score - a.score)
-      .slice(0, 3)
-      .map((p, idx) => ({
-        id: p.id,
-        nickname: p.nickname,
-        score: p.score,
-        place: idx + 1
-      }));
+    // Final flush of any pending answers and player ranks
+    await db.flushAnswers().catch(() => {});
+    const sorted = Array.from(game.players.values()).sort((a, b) => b.score - a.score);
+    await db.batchUpdateSessionPlayers(sorted).catch(() => {});
+
+    const podium = sorted.slice(0, 3).map((p, idx) => ({
+      id: p.id,
+      nickname: p.nickname,
+      score: p.score,
+      place: idx + 1
+    }));
 
     this.io.to(`session:${sessionId}`).emit('game-podium', {
       podium,

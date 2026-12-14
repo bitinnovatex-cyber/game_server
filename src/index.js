@@ -16,14 +16,16 @@ const sessionRoutes = require('./routes/sessions');
 const app = express();
 const server = http.createServer(app);
 
-// Configure Socket.io with CORS
+// Configure Socket.io with CORS and high-throughput optimizations for 1000+ participants
 const io = new Server(server, {
   cors: {
     origin: '*',
     methods: ['GET', 'POST', 'PUT', 'DELETE']
   },
-  pingTimeout: 30000,
-  pingInterval: 15000
+  pingTimeout: 60000,
+  pingInterval: 25000,
+  perMessageDeflate: false, // Drastically reduces CPU overhead when broadcasting to 1000 sockets
+  maxHttpBufferSize: 1e6
 });
 
 gameManager.setIO(io);
@@ -69,7 +71,9 @@ io.on('connection', (socket) => {
       if (typeof callback === 'function') callback({ success: false, error: 'Session not active' });
       return;
     }
+    // Host joins main session room and dedicated host-only room (for answer counters & host controls)
     socket.join(`session:${sessionId}`);
+    socket.join(`session:${sessionId}:host`);
     socket.isHost = true;
     console.log(`[Socket] Host connected for session ${sessionId}`);
 

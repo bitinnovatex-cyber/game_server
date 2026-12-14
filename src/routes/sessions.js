@@ -5,18 +5,22 @@ const gameManager = require('../gameManager');
 
 const router = express.Router();
 
-// 1. PUBLIC: Validate and lookup a live session by its 6-digit PIN
-router.get('/pin/:pin', async (req, res) => {
+// 1. PUBLIC: Validate and lookup a live session by its 6-digit PIN or Session UUID
+router.get(['/pin/:pin', '/lookup/:pin'], async (req, res) => {
   const { pin } = req.params;
   const cleanPin = (pin || '').trim();
 
-  if (!/^\d{6}$/.test(cleanPin)) {
-    return res.status(400).json({ valid: false, error: 'Please enter a valid 6-digit PIN.' });
+  if (!cleanPin) {
+    return res.status(400).json({ valid: false, error: 'Please provide a valid Game PIN or session link.' });
   }
 
   try {
-    // 1. Check in-memory game engine
-    const memoryGame = gameManager.getGameByPin(cleanPin);
+    // 1. Check in-memory game engine by PIN or Session ID
+    let memoryGame = gameManager.getGameByPin(cleanPin);
+    if (!memoryGame) {
+      memoryGame = gameManager.getGame(cleanPin);
+    }
+
     if (memoryGame) {
       return res.json({
         valid: true,
@@ -31,19 +35,20 @@ router.get('/pin/:pin', async (req, res) => {
     }
 
     // 2. Fallback to active DB sessions
+    const isSixDigit = /^\d{6}$/.test(cleanPin);
     const result = await db.query(`
       SELECT s.id, s.pin, s.status,
              q.title as quiz_title,
              (SELECT COUNT(*)::int FROM session_players WHERE session_id = s.id) as player_count
       FROM game_sessions s
       JOIN quizzes q ON q.id = s.quiz_id
-      WHERE s.pin = $1 AND s.status IN ('lobby', 'active')
+      WHERE (s.pin = $1 OR s.id::text = $1) AND s.status IN ('lobby', 'active')
       ORDER BY s.started_at DESC
       LIMIT 1
     `, [cleanPin]);
 
     if (result.rows.length === 0) {
-      return res.status(404).json({ valid: false, error: 'No active quiz found with this PIN. Check the PIN and try again.' });
+      return res.status(404).json({ valid: false, error: 'No active quiz found with this PIN or link. Check the PIN and try again.' });
     }
 
     const session = result.rows[0];
@@ -58,10 +63,11 @@ router.get('/pin/:pin', async (req, res) => {
       }
     });
   } catch (err) {
-    console.error('Error looking up session by PIN:', err.message);
-    res.status(500).json({ valid: false, error: 'Server error checking PIN' });
+    console.error('Error looking up session by PIN/link:', err.message);
+    res.status(500).json({ valid: false, error: 'Server error checking quiz link' });
   }
 });
+
 
 // 1.1 PUBLIC: Legacy check if any active quiz exists (kept for compatibility)
 router.get('/active', async (req, res) => {

@@ -168,8 +168,107 @@ async function initDb() {
   }
 }
 
+// ============================================================
+// HIGH-THROUGHPUT BATCH OPERATIONS FOR 1000+ CONCURRENT USERS
+// ============================================================
+const answerBuffer = [];
+let answerFlushTimer = null;
+
+function queueAnswer(answer) {
+  answerBuffer.push(answer);
+  // Auto-flush immediately if buffer reaches 50, otherwise flush every 1 second
+  if (answerBuffer.length >= 50) {
+    flushAnswers();
+  } else if (!answerFlushTimer) {
+    answerFlushTimer = setTimeout(() => {
+      answerFlushTimer = null;
+      flushAnswers();
+    }, 1000);
+  }
+}
+
+async function flushAnswers() {
+  if (answerFlushTimer) {
+    clearTimeout(answerFlushTimer);
+    answerFlushTimer = null;
+  }
+  if (answerBuffer.length === 0) return;
+
+  const batch = answerBuffer.splice(0, 100);
+  const valueClauses = [];
+  const params = [];
+  let paramIdx = 1;
+
+  for (const item of batch) {
+    valueClauses.push(`($${paramIdx}, $${paramIdx + 1}, $${paramIdx + 2}, $${paramIdx + 3}, $${paramIdx + 4}, $${paramIdx + 5}, $${paramIdx + 6})`);
+    params.push(
+      item.sessionId,
+      item.playerId,
+      item.questionId,
+      item.optionId || null,
+      item.isCorrect,
+      item.timeTakenMs || 0,
+      item.pointsAwarded || 0
+    );
+    paramIdx += 7;
+  }
+
+  const queryText = `
+    INSERT INTO player_answers (session_id, player_id, question_id, option_id, is_correct, time_taken_ms, points_awarded)
+    VALUES ${valueClauses.join(', ')}
+  `;
+
+  try {
+    await safeQuery(queryText, params);
+  } catch (err) {
+    console.error('[DB] Batch answer insert error:', err.message);
+  }
+
+  // If more remain in queue, flush next chunk
+  if (answerBuffer.length > 0) {
+    setImmediate(flushAnswers);
+  }
+}
+
+// Bulk update scores and ranks for up to 1000 players in a single SQL operation
+async function batchUpdateSessionPlayers(playersList) {
+  if (!playersList || playersList.length === 0) return;
+
+  // Process in chunks of 200 to stay well within Postgres parameter limits
+  const chunkSize = 200;
+  for (let i = 0; i < playersList.length; i += chunkSize) {
+    const chunk = playersList.slice(i, i + chunkSize);
+    const valueClauses = [];
+    const params = [];
+    let paramIdx = 1;
+
+    for (const p of chunk) {
+      valueClauses.push(`($${paramIdx}::uuid, $${paramIdx + 1}::int, $${paramIdx + 2}::int, $${paramIdx + 3}::int)`);
+      params.push(p.id, p.score || 0, p.streak || 0, p.rank || 0);
+      paramIdx += 4;
+    }
+
+    const queryText = `
+      UPDATE session_players AS sp
+      SET score = v.score, streak = v.streak, rank = v.rank
+      FROM (VALUES ${valueClauses.join(', ')}) AS v(id, score, streak, rank)
+      WHERE sp.id = v.id
+    `;
+
+    try {
+      await safeQuery(queryText, params);
+    } catch (err) {
+      console.error('[DB] Batch player update error:', err.message);
+    }
+  }
+}
+
 module.exports = {
   pool,
   query: safeQuery,
-  initDb
+  initDb,
+  queueAnswer,
+  flushAnswers,
+  batchUpdateSessionPlayers
 };
+
