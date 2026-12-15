@@ -270,13 +270,13 @@ router.post('/:id/end', requireAuth, async (req, res) => {
   }
 });
 
-// 4. ADMIN: Get past session history
+// 4. ADMIN: Get past & paused session history
 router.get('/history', requireAuth, async (req, res) => {
   try {
     let result;
     if (req.user.role === 'superadmin') {
       result = await db.query(`
-        SELECT s.id, s.pin, s.status, s.started_at, s.ended_at,
+        SELECT s.id, s.pin, s.status, s.started_at, s.ended_at, s.current_question_index,
                q.title as quiz_title,
                COALESCE(u.email, 'Admin') as creator_email,
                COUNT(p.id)::int as total_players,
@@ -286,14 +286,14 @@ router.get('/history', requireAuth, async (req, res) => {
         JOIN quizzes q ON q.id = s.quiz_id
         LEFT JOIN users u ON q.user_id = u.id
         LEFT JOIN session_players p ON p.session_id = s.id
-        WHERE s.status = 'finished'
+        WHERE s.status IN ('finished', 'paused')
         GROUP BY s.id, q.title, u.email
-        ORDER BY s.started_at DESC
+        ORDER BY CASE WHEN s.status = 'paused' THEN 0 ELSE 1 END, s.started_at DESC
         LIMIT 50
       `);
     } else {
       result = await db.query(`
-        SELECT s.id, s.pin, s.status, s.started_at, s.ended_at,
+        SELECT s.id, s.pin, s.status, s.started_at, s.ended_at, s.current_question_index,
                q.title as quiz_title,
                COUNT(p.id)::int as total_players,
                COALESCE(MAX(p.score), 0)::int as top_score,
@@ -301,9 +301,9 @@ router.get('/history', requireAuth, async (req, res) => {
         FROM game_sessions s
         JOIN quizzes q ON q.id = s.quiz_id
         LEFT JOIN session_players p ON p.session_id = s.id
-        WHERE s.status = 'finished' AND q.user_id = $1
+        WHERE s.status IN ('finished', 'paused') AND q.user_id = $1
         GROUP BY s.id, q.title
-        ORDER BY s.started_at DESC
+        ORDER BY CASE WHEN s.status = 'paused' THEN 0 ELSE 1 END, s.started_at DESC
         LIMIT 50
       `, [req.user.userId]);
     }
@@ -314,12 +314,101 @@ router.get('/history', requireAuth, async (req, res) => {
   }
 });
 
-// 5. ADMIN: Get detailed report of a completed session
+// 4.5 ADMIN: Resume a paused session from Dashboard
+router.post('/:id/resume', requireAuth, async (req, res) => {
+  if (req.user.role === 'superadmin') {
+    return res.status(403).json({ error: 'Super Admin has read-only access.' });
+  }
+
+  const { id } = req.params;
+  if (!UUID_REGEX.test(id)) {
+    return res.status(400).json({ error: 'Invalid session ID format' });
+  }
+
+  try {
+    const sessRes = await db.query(
+      `SELECT s.*, q.id as q_id, q.title as quiz_title, q.user_id as quiz_owner_id, q.shuffle_options
+       FROM game_sessions s
+       JOIN quizzes q ON q.id = s.quiz_id
+       WHERE s.id = $1`,
+      [id]
+    );
+    if (sessRes.rows.length === 0) {
+      return res.status(404).json({ error: 'Session not found' });
+    }
+    const sess = sessRes.rows[0];
+    if (sess.quiz_owner_id !== req.user.userId) {
+      return res.status(403).json({ error: 'Unauthorized: You can only resume your own quiz sessions.' });
+    }
+    if (sess.status !== 'paused' && !gameManager.getGame(id)) {
+      return res.status(400).json({ error: 'Only paused sessions can be resumed.' });
+    }
+
+    // If already in memory (live pause), return immediately
+    if (gameManager.getGame(id)) {
+      return res.json({ success: true, session: { id: sess.id, pin: sess.pin, title: sess.quiz_title } });
+    }
+
+    const questionsRes = await db.query(
+      'SELECT * FROM questions WHERE quiz_id = $1 ORDER BY slide_order ASC',
+      [sess.quiz_id]
+    );
+    const questions = questionsRes.rows;
+    if (questions.length > 0) {
+      const qIds = questions.map(q => q.id);
+      const optsRes = await db.query(
+        'SELECT * FROM options WHERE question_id = ANY($1::uuid[]) ORDER BY color_index ASC',
+        [qIds]
+      );
+      const byQ = {};
+      optsRes.rows.forEach(o => {
+        if (!byQ[o.question_id]) byQ[o.question_id] = [];
+        byQ[o.question_id].push(o);
+      });
+      questions.forEach(q => { q.options = byQ[q.id] || []; });
+    }
+
+    const playersRes = await db.query(
+      'SELECT id, nickname, score, streak, rank FROM session_players WHERE session_id = $1 ORDER BY score DESC',
+      [id]
+    );
+
+    const pausedSnapshot = sess.paused_state || {};
+    gameManager.createGame(sess.id, {
+      id: sess.id,
+      pin: sess.pin,
+      quiz: { id: sess.quiz_id, title: sess.quiz_title, user_id: sess.quiz_owner_id, shuffle_options: sess.shuffle_options },
+      questions,
+      currentQIndex: Number.isInteger(pausedSnapshot.currentQIndex) ? pausedSnapshot.currentQIndex : sess.current_question_index,
+      state: 'paused',
+      isLocked: !!pausedSnapshot.isLocked,
+      pausedFromState: pausedSnapshot.pausedFromState || 'leaderboard',
+      pausedTimeLeft: pausedSnapshot.pausedTimeLeft || 0,
+      players: playersRes.rows
+    });
+
+    await db.query(`UPDATE game_sessions SET status = 'active' WHERE id = $1`, [id]);
+
+    res.json({
+      success: true,
+      session: { id: sess.id, pin: sess.pin, title: sess.quiz_title }
+    });
+  } catch (err) {
+    console.error('Error resuming paused session:', err);
+    res.status(500).json({ error: 'Failed to resume session' });
+  }
+});
+
+// 5. ADMIN: Get detailed report of a completed session (with per-question analytics & paginated answers)
 router.get('/:id/report', requireAuth, async (req, res) => {
   const { id } = req.params;
   if (!UUID_REGEX.test(id)) {
     return res.status(400).json({ error: 'Invalid session ID format' });
   }
+  const page = Math.max(parseInt(req.query.page, 10) || 1, 1);
+  const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 50, 1), 200);
+  const offset = (page - 1) * limit;
+
   try {
     const sessionRes = await db.query(`
       SELECT s.*, q.title as quiz_title, q.user_id as quiz_owner_id
@@ -345,7 +434,33 @@ router.get('/:id/report', requireAuth, async (req, res) => {
       ORDER BY score DESC, nickname ASC
     `, [id]);
 
-    // Student answers with question and option details
+    // Per-question aggregated accuracy & response time analytics
+    const questionStatsRes = await db.query(`
+      SELECT q.id as question_id,
+             q.slide_order,
+             q.question_text,
+             COUNT(pa.id)::int as total_answers,
+             COALESCE(SUM(CASE WHEN pa.is_correct THEN 1 ELSE 0 END), 0)::int as correct_count,
+             CASE
+               WHEN COUNT(pa.id) > 0
+               THEN ROUND((SUM(CASE WHEN pa.is_correct THEN 1 ELSE 0 END)::numeric / COUNT(pa.id)) * 100, 1)::float
+               ELSE 0
+             END as accuracy_percent,
+             COALESCE(ROUND(AVG(pa.time_taken_ms)), 0)::int as avg_time_ms
+      FROM questions q
+      LEFT JOIN player_answers pa ON pa.question_id = q.id AND pa.session_id = $1
+      WHERE q.quiz_id = $2
+      GROUP BY q.id, q.slide_order, q.question_text
+      ORDER BY q.slide_order ASC
+    `, [id, session.quiz_id]);
+
+    const countRes = await db.query(
+      `SELECT COUNT(*)::int as total FROM player_answers WHERE session_id = $1`,
+      [id]
+    );
+    const totalAnswers = countRes.rows[0]?.total || 0;
+
+    // Paginated student answers with question and option details
     const answersRes = await db.query(`
       SELECT pa.*, p.nickname, q.question_text, q.slide_order, o.option_text as chosen_option_text
       FROM player_answers pa
@@ -354,12 +469,20 @@ router.get('/:id/report', requireAuth, async (req, res) => {
       LEFT JOIN options o ON o.id = pa.option_id
       WHERE pa.session_id = $1
       ORDER BY q.slide_order ASC, pa.points_awarded DESC
-    `, [id]);
+      LIMIT $2 OFFSET $3
+    `, [id, limit, offset]);
 
     res.json({
       session,
       players: playersRes.rows,
-      answers: answersRes.rows
+      questionStats: questionStatsRes.rows,
+      answers: answersRes.rows,
+      answersPagination: {
+        page,
+        limit,
+        totalAnswers,
+        totalPages: Math.max(1, Math.ceil(totalAnswers / limit))
+      }
     });
   } catch (err) {
     console.error('Error fetching session report:', err);

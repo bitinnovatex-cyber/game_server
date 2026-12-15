@@ -92,11 +92,13 @@ async function initDb(retries = 3) {
         title VARCHAR(255) NOT NULL,
         description TEXT,
         cover_image TEXT,
+        shuffle_options BOOLEAN DEFAULT false,
         created_at TIMESTAMPTZ DEFAULT NOW(),
         updated_at TIMESTAMPTZ DEFAULT NOW()
       );
 
       ALTER TABLE quizzes ADD COLUMN IF NOT EXISTS user_id UUID REFERENCES users(id) ON DELETE SET NULL;
+      ALTER TABLE quizzes ADD COLUMN IF NOT EXISTS shuffle_options BOOLEAN DEFAULT false;
 
       CREATE TABLE IF NOT EXISTS questions (
         id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -124,9 +126,12 @@ async function initDb(retries = 3) {
         pin VARCHAR(8) NOT NULL,
         status VARCHAR(20) DEFAULT 'lobby',
         current_question_index INT DEFAULT -1,
+        paused_state JSONB,
         started_at TIMESTAMPTZ DEFAULT NOW(),
         ended_at TIMESTAMPTZ
       );
+
+      ALTER TABLE game_sessions ADD COLUMN IF NOT EXISTS paused_state JSONB;
 
       CREATE TABLE IF NOT EXISTS session_players (
         id UUID PRIMARY KEY DEFAULT gen_random_uuid(),

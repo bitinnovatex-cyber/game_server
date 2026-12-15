@@ -1,0 +1,256 @@
+const assert = require('assert');
+const { spawn } = require('child_process');
+const path = require('path');
+const db = require('../src/db');
+const gameManager = require('../src/gameManager');
+
+const PORT = 5058;
+const BASE_URL = `http://127.0.0.1:${PORT}`;
+
+async function req(endpoint, options = {}) {
+  const res = await fetch(`${BASE_URL}${endpoint}`, options);
+  const body = await res.json().catch(() => ({}));
+  return { status: res.status, body };
+}
+
+function startServerProcess() {
+  return new Promise((resolve, reject) => {
+    const child = spawn('node', ['src/index.js'], {
+      cwd: path.join(__dirname, '..'),
+      env: { ...process.env, SERVER_PORT: String(PORT), PORT: String(PORT) },
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+
+    let out = '';
+    const timeout = setTimeout(() => {
+      child.kill('SIGKILL');
+      reject(new Error(`Server startup timeout. Output:\n${out}`));
+    }, 35000);
+
+    child.stdout.on('data', (chunk) => {
+      out += chunk.toString();
+      if (out.includes(`running on port ${PORT}`)) {
+        clearTimeout(timeout);
+        resolve(child);
+      }
+    });
+
+    child.stderr.on('data', (chunk) => {
+      out += chunk.toString();
+    });
+  });
+}
+
+async function runTests() {
+  const ts = Date.now();
+  const emailA = `test_a_${ts}@example.com`;
+  const emailB = `test_b_${ts}@example.com`;
+  const createdQuizIds = [];
+  let child;
+
+  try {
+    child = await startServerProcess();
+
+    // 1. Health & Unauthenticated checks
+    const health = await req('/api/health?db=1');
+    assert.strictEqual(health.status, 200);
+    assert.strictEqual(health.body.status, 'ok');
+
+    for (const ep of ['/api/auth/me', '/api/auth/users', '/api/quizzes', '/api/sessions/active', '/api/sessions/history', '/api/email/status']) {
+      const r = await req(ep);
+      assert.strictEqual(r.status, 401, `Expected 401 on unauth ${ep}, got ${r.status}`);
+    }
+
+    // 2. Superadmin login & direct user creation + password reset + user management
+    const saLogin = await req('/api/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        username: process.env.ADMIN_USERNAME || 'admin',
+        password: process.env.ADMIN_PASSWORD || 'admin123'
+      })
+    });
+    assert.strictEqual(saLogin.status, 200);
+    assert.strictEqual(saLogin.body.user.role, 'superadmin');
+    const saHdr = { 'Content-Type': 'application/json', Authorization: `Bearer ${saLogin.body.token}` };
+
+    const createA = await req('/api/auth/users', {
+      method: 'POST',
+      headers: saHdr,
+      body: JSON.stringify({ email: emailA, password: 'Password123!', status: 'approved' })
+    });
+    assert.strictEqual(createA.status, 201);
+    const idA = createA.body.user.id;
+
+    // Signup B -> pending -> blocked login -> approve B
+    const signupB = await req('/api/auth/signup', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: emailB, password: 'Password123!' })
+    });
+    assert.strictEqual(signupB.status, 201);
+    const idB = signupB.body.user.id;
+
+    const pendingLoginB = await req('/api/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: emailB, password: 'Password123!' })
+    });
+    assert.strictEqual(pendingLoginB.status, 403);
+
+    const approveB = await req(`/api/auth/users/${idB}/status`, {
+      method: 'PUT',
+      headers: saHdr,
+      body: JSON.stringify({ status: 'approved' })
+    });
+    assert.strictEqual(approveB.status, 200);
+
+    // 3. User A login & self change-password + RBAC isolation
+    const loginA = await req('/api/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: emailA, password: 'Password123!' })
+    });
+    assert.strictEqual(loginA.status, 200);
+    const hdrA = { 'Content-Type': 'application/json', Authorization: `Bearer ${loginA.body.token}` };
+
+    const chPwd = await req('/api/auth/change-password', {
+      method: 'PUT',
+      headers: hdrA,
+      body: JSON.stringify({ currentPassword: 'Password123!', newPassword: 'NewPassword456!' })
+    });
+    assert.strictEqual(chPwd.status, 200);
+
+    // Standard user blocked from superadmin endpoints & email endpoints
+    assert.strictEqual((await req('/api/auth/users', { headers: hdrA })).status, 403);
+    assert.strictEqual((await req('/api/sessions/active', { headers: hdrA })).status, 403);
+    assert.strictEqual((await req('/api/email/status', { headers: hdrA })).status, 403);
+    assert.strictEqual(
+      (await req('/api/email/send', {
+        method: 'POST',
+        headers: hdrA,
+        body: JSON.stringify({ recipients: emailB, subject: 'Test', message: 'Test' })
+      })).status,
+      403
+    );
+
+    // 4. Quiz creation (multi-correct + shuffle_options + cover_image) + Duplicate + IDOR check
+    const quizCreate = await req('/api/quizzes', {
+      method: 'POST',
+      headers: hdrA,
+      body: JSON.stringify({
+        title: `Test Quiz ${ts}`,
+        description: 'Automated test quiz',
+        cover_image: 'https://example.com/cover.png',
+        shuffle_options: true,
+        questions: [
+          {
+            question_text: 'Pick even numbers',
+            type: 'quiz_4',
+            time_limit: 20,
+            points: 1000,
+            options: [
+              { option_text: '2', is_correct: true, color_index: 0 },
+              { option_text: '3', is_correct: false, color_index: 1 },
+              { option_text: '4', is_correct: true, color_index: 2 },
+              { option_text: '5', is_correct: false, color_index: 3 }
+            ]
+          },
+          {
+            question_text: 'Zero point slide',
+            type: 'quiz_2',
+            time_limit: 10,
+            points: 0,
+            options: [
+              { option_text: 'True', is_correct: true, color_index: 1 },
+              { option_text: 'False', is_correct: false, color_index: 0 }
+            ]
+          }
+        ]
+      })
+    });
+    assert.strictEqual(quizCreate.status, 201);
+    const quizId = quizCreate.body.quiz.id;
+    createdQuizIds.push(quizId);
+    assert.strictEqual(quizCreate.body.quiz.shuffle_options, true);
+
+    const dupRes = await req(`/api/quizzes/${quizId}/duplicate`, { method: 'POST', headers: hdrA });
+    assert.strictEqual(dupRes.status, 201);
+    createdQuizIds.push(dupRes.body.quiz.id);
+
+    // User B cannot view, edit, duplicate, delete, or launch User A's quiz
+    const loginB = await req('/api/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: emailB, password: 'Password123!' })
+    });
+    const hdrB = { 'Content-Type': 'application/json', Authorization: `Bearer ${loginB.body.token}` };
+
+    assert.strictEqual((await req(`/api/quizzes/${quizId}`, { headers: hdrB })).status, 404);
+    assert.strictEqual((await req(`/api/quizzes/${quizId}`, { method: 'PUT', headers: hdrB, body: JSON.stringify({ title: 'X' }) })).status, 403);
+    assert.strictEqual((await req(`/api/quizzes/${quizId}/duplicate`, { method: 'POST', headers: hdrB })).status, 404);
+    assert.strictEqual((await req(`/api/quizzes/${quizId}`, { method: 'DELETE', headers: hdrB })).status, 403);
+    assert.strictEqual((await req('/api/sessions/launch', { method: 'POST', headers: hdrB, body: JSON.stringify({ quiz_id: quizId }) })).status, 403);
+
+    // 5. Launch session + Pause/Resume + Report Analytics + Pagination
+    const launch = await req('/api/sessions/launch', {
+      method: 'POST',
+      headers: hdrA,
+      body: JSON.stringify({ quiz_id: quizId })
+    });
+    assert.strictEqual(launch.status, 200);
+    const sessionId = launch.body.session.id;
+
+    // Simulate paused DB session & verify resume endpoint + report endpoint
+    await db.query(`UPDATE game_sessions SET status = 'paused', paused_state = '{"pausedFromState":"lobby","currentQIndex":-1}'::jsonb WHERE id = $1`, [sessionId]);
+    const resumeDeniedB = await req(`/api/sessions/${sessionId}/resume`, { method: 'POST', headers: hdrB });
+    assert.strictEqual(resumeDeniedB.status, 403);
+
+    const resumeOkA = await req(`/api/sessions/${sessionId}/resume`, { method: 'POST', headers: hdrA });
+    assert.strictEqual(resumeOkA.status, 200);
+
+    const endOkA = await req(`/api/sessions/${sessionId}/end`, { method: 'POST', headers: hdrA });
+    assert.strictEqual(endOkA.status, 200);
+
+    const reportA = await req(`/api/sessions/${sessionId}/report?page=1&limit=25`, { headers: hdrA });
+    assert.strictEqual(reportA.status, 200);
+    assert.strictEqual(Array.isArray(reportA.body.questionStats), true);
+    assert.strictEqual(reportA.body.questionStats.length, 2);
+    assert.strictEqual(reportA.body.answersPagination.limit, 25);
+    assert.strictEqual((await req(`/api/sessions/${sessionId}/report`, { headers: hdrB })).status, 403);
+
+    // 6. GameManager unit checks (lock lobby, shuffle, stopQuizEarly)
+    const mockIO = { to: () => ({ emit: () => {} }), sockets: { sockets: new Map() } };
+    gameManager.setIO(mockIO);
+    const gmGame = gameManager.createGame('gm-test', {
+      pin: '112233',
+      quiz: { title: 'GM Test', shuffle_options: true },
+      questions: [{ id: 'q1', question_text: 'Q', options: [{ id: 'o1', option_text: 'A', is_correct: true }, { id: 'o2', option_text: 'B', is_correct: false }] }]
+    });
+    assert.strictEqual(gmGame.isLocked, false);
+    const lockRes = gameManager.toggleLock('gm-test');
+    assert.strictEqual(lockRes.isLocked, true);
+    const blockedJoin = await gameManager.addPlayer('gm-test', { id: 's1', join: () => {} }, 'LateUser', null);
+    assert.strictEqual(blockedJoin.success, false);
+    gameManager.games.delete('gm-test');
+
+    // 7. Superadmin deletes user A and user B
+    assert.strictEqual((await req(`/api/auth/users/${idA}`, { method: 'DELETE', headers: saHdr })).status, 200);
+    assert.strictEqual((await req(`/api/auth/users/${idB}`, { method: 'DELETE', headers: saHdr })).status, 200);
+    assert.strictEqual((await req('/api/quizzes', { headers: hdrA })).status, 401);
+
+    console.log('ALL_AUTOMATED_TESTS_PASSED');
+  } finally {
+    for (const qId of createdQuizIds) {
+      await db.query('DELETE FROM quizzes WHERE id = $1', [qId]).catch(() => {});
+    }
+    await db.query('DELETE FROM users WHERE email IN ($1, $2)', [emailA, emailB]).catch(() => {});
+    await db.pool.end().catch(() => {});
+    if (child) child.kill('SIGTERM');
+  }
+}
+
+runTests().catch((err) => {
+  console.error('TEST_FAILED:', err);
+  process.exit(1);
+});

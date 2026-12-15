@@ -20,10 +20,35 @@ app.set('trust proxy', 1);
 app.disable('x-powered-by');
 const server = http.createServer(app);
 
+// Allowed frontend origins (CORS)
+const allowedOrigins = new Set([
+  'http://localhost:3000',
+  'http://localhost:5173',
+  'http://127.0.0.1:3000',
+  'http://127.0.0.1:5173',
+  'https://game-client-eight.vercel.app'
+]);
+if (process.env.CLIENT_URL) {
+  process.env.CLIENT_URL.split(',').forEach((u) => {
+    const clean = u.trim().replace(/\/+$/, '');
+    if (clean) allowedOrigins.add(clean);
+  });
+}
+
+function corsOriginCheck(origin, callback) {
+  // Allow same-origin / server-to-server / curl without Origin header, or allowed origins
+  if (!origin) return callback(null, true);
+  const cleanOrigin = origin.replace(/\/+$/, '');
+  if (allowedOrigins.has(cleanOrigin)) {
+    return callback(null, true);
+  }
+  return callback(new Error('Origin not allowed by CORS'));
+}
+
 // Configure Socket.io with CORS and high-throughput optimizations for 1000+ participants on free plan
 const io = new Server(server, {
   cors: {
-    origin: '*',
+    origin: corsOriginCheck,
     methods: ['GET', 'POST', 'PUT', 'DELETE']
   },
   serveClient: false,
@@ -37,7 +62,7 @@ const io = new Server(server, {
 gameManager.setIO(io);
 
 // Middleware & Security Headers
-app.use(cors({ origin: '*' }));
+app.use(cors({ origin: corsOriginCheck }));
 app.use((req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Frame-Options', 'DENY');
@@ -159,6 +184,8 @@ io.on('connection', (socket) => {
             pin: game.pin,
             title: game.quiz.title,
             state: game.state,
+            isLocked: !!game.isLocked,
+            pausedFromState: game.pausedFromState || null,
             playerCount: playerList.length,
             players: playerList,
             currentQIndex: game.currentQIndex,
@@ -230,6 +257,38 @@ io.on('connection', (socket) => {
     }
   });
 
+  // 7.6 Host toggles optional lobby lock
+  socket.on('host-toggle-lock', (payload, callback) => {
+    const { sessionId } = payload && typeof payload === 'object' ? payload : {};
+    if (!socket.isHost || !sessionId || socket.hostSessionId !== sessionId) {
+      if (typeof callback === 'function') callback({ success: false, error: 'Unauthorized host action' });
+      return;
+    }
+    const res = gameManager.toggleLock(sessionId);
+    if (typeof callback === 'function') callback(res);
+  });
+
+  // 7.7 Host pauses quiz (saves progress & scores in DB)
+  socket.on('host-pause-quiz', async (payload) => {
+    const { sessionId } = payload && typeof payload === 'object' ? payload : {};
+    if (!socket.isHost || !sessionId || socket.hostSessionId !== sessionId) return;
+    await gameManager.pauseQuiz(sessionId);
+  });
+
+  // 7.8 Host resumes paused quiz
+  socket.on('host-resume-quiz', async (payload) => {
+    const { sessionId } = payload && typeof payload === 'object' ? payload : {};
+    if (!socket.isHost || !sessionId || socket.hostSessionId !== sessionId) return;
+    await gameManager.resumeQuiz(sessionId);
+  });
+
+  // 7.9 Host stops quiz early and shows final podium with current scores
+  socket.on('host-stop-quiz', async (payload) => {
+    const { sessionId } = payload && typeof payload === 'object' ? payload : {};
+    if (!socket.isHost || !sessionId || socket.hostSessionId !== sessionId) return;
+    await gameManager.stopQuizEarly(sessionId);
+  });
+
   // 8. Participant submits an answer (strictly bound to this socket's joined player & session)
   socket.on('submit-answer', async (payload, callback) => {
     try {
@@ -257,8 +316,15 @@ const PORT = process.env.SERVER_PORT || (process.env.PORT && process.env.PORT !=
 
 async function startServer() {
   try {
+    if (!process.env.JWT_SECRET || process.env.JWT_SECRET === 'kahoot_ultra_secure_jwt_token_key_2026_xyz987') {
+      console.warn('[Security] WARNING: Set a unique JWT_SECRET in environment variables for production!');
+    }
+    if (!process.env.ADMIN_PASSWORD || process.env.ADMIN_PASSWORD === 'admin123') {
+      console.warn('[Security] WARNING: Default ADMIN_PASSWORD is active. Change ADMIN_PASSWORD in environment variables!');
+    }
+
     await db.initDb();
-    // Mark any orphaned active/lobby sessions from prior server runs as finished
+    // Mark orphaned active/lobby sessions from prior server runs as finished (keep 'paused' sessions intact so hosts can resume!)
     await db.query(
       `UPDATE game_sessions SET status = 'finished', ended_at = COALESCE(ended_at, NOW()) WHERE status IN ('lobby', 'active')`
     );

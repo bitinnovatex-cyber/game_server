@@ -3,7 +3,6 @@ const crypto = require('crypto');
 const jwt = require('jsonwebtoken');
 const bcrypt = require('bcryptjs');
 const db = require('../db');
-const emailService = require('../emailService');
 const { getJwtSecret, requireAuth, requireSuperAdmin, invalidateUserStatusCache } = require('../middleware/auth');
 
 function safeCompareStrings(a, b) {
@@ -53,8 +52,7 @@ router.post('/signup', async (req, res) => {
     );
 
     const newUser = result.rows[0];
-    // Fire-and-forget confirmation & super admin alert emails
-    emailService.sendSignupEmails(newUser.email).catch(() => {});
+    // Automated emails intentionally disabled: emails are sent only manually by Super Admin.
 
     res.status(201).json({
       success: true,
@@ -209,7 +207,6 @@ router.put('/users/:id/status', requireAuth, requireSuperAdmin, async (req, res)
     }
 
     invalidateUserStatusCache(id);
-    emailService.sendAccountStatusEmail(result.rows[0].email, status).catch(() => {});
 
     res.json({
       success: true,
@@ -219,6 +216,133 @@ router.put('/users/:id/status', requireAuth, requireSuperAdmin, async (req, res)
   } catch (err) {
     console.error('Update user status error:', err);
     res.status(500).json({ error: 'Failed to update user status' });
+  }
+});
+
+// 6. PROTECTED: Change own password (for DB admin users)
+router.put('/change-password', requireAuth, async (req, res) => {
+  if (req.user.role === 'superadmin') {
+    return res.status(400).json({ error: 'Super Admin password is managed via server environment variables (ADMIN_PASSWORD).' });
+  }
+
+  const { currentPassword, newPassword } = req.body || {};
+  if (typeof currentPassword !== 'string' || typeof newPassword !== 'string') {
+    return res.status(400).json({ error: 'Current password and new password are required' });
+  }
+  if (newPassword.length < 6 || newPassword.length > 128) {
+    return res.status(400).json({ error: 'New password must be between 6 and 128 characters' });
+  }
+
+  try {
+    const uRes = await db.query('SELECT id, password_hash FROM users WHERE id = $1', [req.user.userId]);
+    if (uRes.rows.length === 0) {
+      return res.status(404).json({ error: 'User not found' });
+    }
+
+    const match = await bcrypt.compare(currentPassword, uRes.rows[0].password_hash);
+    if (!match) {
+      return res.status(401).json({ error: 'Current password is incorrect' });
+    }
+
+    const nextHash = await bcrypt.hash(newPassword, 10);
+    await db.query('UPDATE users SET password_hash = $1, updated_at = NOW() WHERE id = $2', [nextHash, req.user.userId]);
+    res.json({ success: true, message: 'Password updated successfully' });
+  } catch (err) {
+    console.error('Change password error:', err);
+    res.status(500).json({ error: 'Failed to update password' });
+  }
+});
+
+// 7. SUPER ADMIN: Create an admin user directly
+router.post('/users', requireAuth, requireSuperAdmin, async (req, res) => {
+  try {
+    const { email, password, status = 'approved' } = req.body || {};
+    if (typeof email !== 'string' || !email.trim() || email.trim().length > 255 || !EMAIL_REGEX.test(email.trim())) {
+      return res.status(400).json({ error: 'A valid email address is required' });
+    }
+    if (typeof password !== 'string' || password.length < 6 || password.length > 128) {
+      return res.status(400).json({ error: 'Password must be between 6 and 128 characters' });
+    }
+    if (!['approved', 'pending', 'rejected'].includes(status)) {
+      return res.status(400).json({ error: 'Invalid status' });
+    }
+
+    const cleanEmail = email.trim().toLowerCase();
+    const adminUsername = (process.env.ADMIN_USERNAME || 'admin').trim().toLowerCase();
+    if (cleanEmail === adminUsername) {
+      return res.status(403).json({ error: 'This identifier is reserved.' });
+    }
+
+    const existing = await db.query('SELECT id FROM users WHERE email = $1', [cleanEmail]);
+    if (existing.rows.length > 0) {
+      return res.status(409).json({ error: 'An account with this email already exists' });
+    }
+
+    const passwordHash = await bcrypt.hash(password, 10);
+    const result = await db.query(
+      `INSERT INTO users (email, password_hash, role, status)
+       VALUES ($1, $2, 'admin', $3)
+       RETURNING id, email, role, status, created_at`,
+      [cleanEmail, passwordHash, status]
+    );
+
+    res.status(201).json({
+      success: true,
+      message: 'User account created successfully',
+      user: result.rows[0]
+    });
+  } catch (err) {
+    console.error('Admin create user error:', err);
+    res.status(500).json({ error: 'Failed to create user' });
+  }
+});
+
+// 8. SUPER ADMIN: Reset a user's password
+router.put('/users/:id/password', requireAuth, requireSuperAdmin, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { newPassword } = req.body || {};
+    if (!UUID_REGEX.test(id)) {
+      return res.status(400).json({ error: 'Invalid user ID format' });
+    }
+    if (typeof newPassword !== 'string' || newPassword.length < 6 || newPassword.length > 128) {
+      return res.status(400).json({ error: 'New password must be between 6 and 128 characters' });
+    }
+
+    const nextHash = await bcrypt.hash(newPassword, 10);
+    const result = await db.query(
+      'UPDATE users SET password_hash = $1, updated_at = NOW() WHERE id = $2 RETURNING id, email',
+      [nextHash, id]
+    );
+    if (result.rows.length === 0) {
+      return res.status(404).json({ error: 'User not found' });
+    }
+
+    res.json({ success: true, message: `Password updated for ${result.rows[0].email}` });
+  } catch (err) {
+    console.error('Reset user password error:', err);
+    res.status(500).json({ error: 'Failed to reset password' });
+  }
+});
+
+// 9. SUPER ADMIN: Delete an admin user
+router.delete('/users/:id', requireAuth, requireSuperAdmin, async (req, res) => {
+  try {
+    const { id } = req.params;
+    if (!UUID_REGEX.test(id)) {
+      return res.status(400).json({ error: 'Invalid user ID format' });
+    }
+
+    const result = await db.query('DELETE FROM users WHERE id = $1 RETURNING id, email', [id]);
+    if (result.rows.length === 0) {
+      return res.status(404).json({ error: 'User not found' });
+    }
+
+    invalidateUserStatusCache(id);
+    res.json({ success: true, message: `User ${result.rows[0].email} deleted` });
+  } catch (err) {
+    console.error('Delete user error:', err);
+    res.status(500).json({ error: 'Failed to delete user' });
   }
 });
 

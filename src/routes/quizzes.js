@@ -145,7 +145,7 @@ router.post('/', requireAuth, async (req, res) => {
     return res.status(403).json({ error: 'Super Admin has read-only access to quizzes. Please use an Admin account to create quizzes.' });
   }
 
-  const { title, description, cover_image, questions = [] } = req.body || {};
+  const { title, description, cover_image, shuffle_options = false, questions = [] } = req.body || {};
   if (typeof title !== 'string' || !title.trim()) {
     return res.status(400).json({ error: 'Title is required' });
   }
@@ -158,9 +158,9 @@ router.post('/', requireAuth, async (req, res) => {
     await client.query('BEGIN');
 
     const quizRes = await client.query(
-      `INSERT INTO quizzes (title, description, cover_image, user_id) 
-       VALUES ($1, $2, $3, $4) RETURNING *`,
-      [cleanTitle, cleanDesc, cleanCover, req.user.userId]
+      `INSERT INTO quizzes (title, description, cover_image, shuffle_options, user_id) 
+       VALUES ($1, $2, $3, $4, $5) RETURNING *`,
+      [cleanTitle, cleanDesc, cleanCover, !!shuffle_options, req.user.userId]
     );
     const newQuiz = quizRes.rows[0];
 
@@ -188,7 +188,7 @@ router.put('/:id', requireAuth, async (req, res) => {
   if (!UUID_REGEX.test(id)) {
     return res.status(400).json({ error: 'Invalid quiz ID format' });
   }
-  const { title, description, cover_image, questions = [] } = req.body || {};
+  const { title, description, cover_image, shuffle_options = false, questions = [] } = req.body || {};
 
   if (typeof title !== 'string' || !title.trim()) {
     return res.status(400).json({ error: 'Title is required' });
@@ -211,9 +211,9 @@ router.put('/:id', requireAuth, async (req, res) => {
     await client.query('BEGIN');
 
     await client.query(
-      `UPDATE quizzes SET title = $1, description = $2, cover_image = $3, updated_at = NOW()
-       WHERE id = $4 AND user_id = $5`,
-      [cleanTitle, cleanDesc, cleanCover, id, req.user.userId]
+      `UPDATE quizzes SET title = $1, description = $2, cover_image = $3, shuffle_options = $4, updated_at = NOW()
+       WHERE id = $5 AND user_id = $6`,
+      [cleanTitle, cleanDesc, cleanCover, !!shuffle_options, id, req.user.userId]
     );
 
     // Delete old questions (options cascade deleted)
@@ -228,6 +228,61 @@ router.put('/:id', requireAuth, async (req, res) => {
     await client.query('ROLLBACK');
     console.error('Error updating quiz:', err);
     res.status(500).json({ error: 'Failed to update quiz' });
+  } finally {
+    client.release();
+  }
+});
+
+// 4.5 Duplicate an existing quiz (with all slides and options)
+router.post('/:id/duplicate', requireAuth, async (req, res) => {
+  if (req.user.role === 'superadmin') {
+    return res.status(403).json({ error: 'Super Admin has read-only access to quizzes.' });
+  }
+
+  const { id } = req.params;
+  if (!UUID_REGEX.test(id)) {
+    return res.status(400).json({ error: 'Invalid quiz ID format' });
+  }
+
+  const client = await db.pool.connect();
+  try {
+    const origRes = await client.query('SELECT * FROM quizzes WHERE id = $1 AND user_id = $2', [id, req.user.userId]);
+    if (origRes.rows.length === 0) {
+      return res.status(404).json({ error: 'Quiz not found or unauthorized' });
+    }
+    const orig = origRes.rows[0];
+
+    const qRes = await client.query('SELECT * FROM questions WHERE quiz_id = $1 ORDER BY slide_order ASC', [id]);
+    const questions = qRes.rows;
+
+    if (questions.length > 0) {
+      const qIds = questions.map(q => q.id);
+      const oRes = await client.query('SELECT * FROM options WHERE question_id = ANY($1::uuid[]) ORDER BY color_index ASC', [qIds]);
+      const byQ = {};
+      oRes.rows.forEach(o => {
+        if (!byQ[o.question_id]) byQ[o.question_id] = [];
+        byQ[o.question_id].push(o);
+      });
+      questions.forEach(q => { q.options = byQ[q.id] || []; });
+    }
+
+    await client.query('BEGIN');
+    const copyTitle = `${orig.title} (Copy)`.slice(0, 255);
+    const newQuizRes = await client.query(
+      `INSERT INTO quizzes (title, description, cover_image, shuffle_options, user_id)
+       VALUES ($1, $2, $3, $4, $5) RETURNING *`,
+      [copyTitle, orig.description || '', orig.cover_image || '', !!orig.shuffle_options, req.user.userId]
+    );
+    const duplicated = newQuizRes.rows[0];
+
+    await insertQuestionsAndOptions(client, duplicated.id, questions);
+    await client.query('COMMIT');
+
+    res.status(201).json({ success: true, quiz: duplicated });
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    console.error('Error duplicating quiz:', err);
+    res.status(500).json({ error: 'Failed to duplicate quiz' });
   } finally {
     client.release();
   }

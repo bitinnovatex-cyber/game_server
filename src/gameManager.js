@@ -21,20 +21,39 @@ class GameManager {
       if (existing.cleanupTimer) clearTimeout(existing.cleanupTimer);
     }
 
+    const shuffleOptions = !!(data.quiz && data.quiz.shuffle_options);
+    const preparedQuestions = (data.questions || []).map((q) => {
+      const opts = [...(q.options || [])];
+      if (shuffleOptions && opts.length > 1) {
+        for (let i = opts.length - 1; i > 0; i--) {
+          const j = Math.floor(Math.random() * (i + 1));
+          [opts[i], opts[j]] = [opts[j], opts[i]];
+        }
+        return {
+          ...q,
+          options: opts.map((o, idx) => ({ ...o, color_index: idx }))
+        };
+      }
+      return q;
+    });
+
     const game = {
       id: sessionId,
       pin: data.pin,
       quiz: data.quiz,
-      questions: data.questions,
-      currentQIndex: -1,
-      state: 'lobby', // 'lobby' | 'intro' | 'question' | 'result' | 'leaderboard' | 'podium'
+      questions: preparedQuestions,
+      currentQIndex: Number.isInteger(data.currentQIndex) ? data.currentQIndex : -1,
+      state: data.state || 'lobby', // 'lobby' | 'intro' | 'question' | 'result' | 'leaderboard' | 'paused' | 'podium'
+      isLocked: !!data.isLocked,
+      pausedFromState: data.pausedFromState || null,
+      pausedTimeLeft: data.pausedTimeLeft || 0,
       players: new Map(), // playerId -> { id, socketId, nickname, score, streak, rank, currentAnswer }
       timer: null,
       introTimer: null,
       lobbyUpdateTimer: null,
       answerCountTimer: null,
       cleanupTimer: null,
-      timeLeft: 0,
+      timeLeft: data.pausedTimeLeft || 0,
       qStartTime: null,
       answerStats: [0, 0, 0, 0], // counts per color_index
       lastResultData: null,
@@ -42,9 +61,31 @@ class GameManager {
       lastPodiumData: null
     };
 
+    if (Array.isArray(data.players)) {
+      data.players.forEach((p) => {
+        game.players.set(p.id, {
+          id: p.id,
+          socketId: null,
+          nickname: p.nickname,
+          score: p.score || 0,
+          streak: p.streak || 0,
+          rank: p.rank || 0,
+          currentAnswer: null
+        });
+      });
+    }
+
     this.games.set(sessionId, game);
     console.log(`[GameManager] Game created for session ${sessionId} (PIN: ${game.pin}) with ${game.questions.length} questions`);
     return game;
+  }
+
+  toggleLock(sessionId) {
+    const game = this.games.get(sessionId);
+    if (!game) return { success: false, error: 'Game not found' };
+    game.isLocked = !game.isLocked;
+    this.io.to(`session:${sessionId}:host`).emit('lobby-lock-update', { isLocked: game.isLocked });
+    return { success: true, isLocked: game.isLocked };
   }
 
   getGame(sessionId) {
@@ -141,6 +182,8 @@ class GameManager {
       },
       quizTitle: game.quiz?.title || 'Live Quiz',
       playerCount: game.players.size,
+      isLocked: !!game.isLocked,
+      pausedFromState: game.pausedFromState || null,
       gameState: game.state,
       currentQIndex: game.currentQIndex,
       currentQuestion: currentQData,
@@ -148,6 +191,13 @@ class GameManager {
       answered: player.currentAnswer !== null,
       resultData: playerResult,
       leaderboardData: game.state === 'leaderboard' ? game.lastLeaderboardData : null,
+      myRank: {
+        id: player.id,
+        nickname: player.nickname,
+        score: player.score,
+        streak: player.streak,
+        rank: player.rank
+      },
       podiumData: game.state === 'podium' ? game.lastPodiumData : null
     };
   }
@@ -170,16 +220,23 @@ class GameManager {
 
     const cleanName = (typeof nickname === 'string' ? nickname : 'Player').trim().slice(0, 30) || 'Player';
 
-    // 1. Only re-attach if the client presents their matching existingPlayerId.
-    // Reject fresh joins using an already-taken nickname so nobody can hijack another player's session.
+    // 1. Only re-attach if the client presents their matching existingPlayerId,
+    // or if this player was restored from a paused DB session with no active socket yet.
     let player = null;
     if (existingPlayerId && typeof existingPlayerId === 'string' && game.players.has(existingPlayerId)) {
       player = game.players.get(existingPlayerId);
     } else {
       for (const p of game.players.values()) {
         if (p.nickname.toLowerCase() === cleanName.toLowerCase()) {
+          if (p.socketId === null) {
+            player = p;
+            break;
+          }
           return { success: false, error: 'That nickname is already taken in this session. Please choose another.' };
         }
+      }
+      if (!player && game.isLocked) {
+        return { success: false, error: 'This quiz lobby has been locked by the host.' };
       }
     }
 
@@ -492,9 +549,6 @@ class GameManager {
     this.clearGameTimer(sessionId);
     game.state = 'result';
 
-    if (typeof optionId !== 'string') {
-      return { success: false, error: 'Invalid option selected' };
-    }
     const currentQ = game.questions[game.currentQIndex];
     const correctOptions = (currentQ.options || []).filter(o => o.is_correct);
     const correctOptionIds = correctOptions.map(o => o.id);
@@ -571,24 +625,177 @@ class GameManager {
 
     game.state = 'leaderboard';
 
-    const sorted = Array.from(game.players.values())
-      .sort((a, b) => b.score - a.score)
-      .slice(0, 5)
-      .map(p => ({
-        id: p.id,
-        nickname: p.nickname,
-        score: p.score,
-        streak: p.streak,
-        rank: p.rank
+    const sortedAll = Array.from(game.players.values()).sort((a, b) => b.score - a.score);
+    sortedAll.forEach((p, idx) => {
+      p.rank = idx + 1;
+    });
+
+    const top5 = sortedAll.slice(0, 5).map(p => ({
+      id: p.id,
+      nickname: p.nickname,
+      score: p.score,
+      streak: p.streak,
+      rank: p.rank
+    }));
+
+    const isLastQuestion = game.currentQIndex >= game.questions.length - 1;
+    game.lastLeaderboardData = top5;
+
+    // Host receives top 5 leaderboard
+    this.io.to(`session:${sessionId}:host`).emit('show-leaderboard', {
+      leaderboard: top5,
+      isLastQuestion
+    });
+
+    // Participants receive top 5 PLUS their own exact rank & score, streamed in chunks for 1000+ users
+    let pIdx = 0;
+    const chunkSize = 100;
+    const sendLeaderboardChunks = () => {
+      const end = Math.min(pIdx + chunkSize, sortedAll.length);
+      for (; pIdx < end; pIdx++) {
+        const p = sortedAll[pIdx];
+        const sock = this.io.sockets.sockets.get(p.socketId);
+        if (sock) {
+          sock.emit('show-leaderboard', {
+            leaderboard: top5,
+            myRank: {
+              id: p.id,
+              nickname: p.nickname,
+              score: p.score,
+              streak: p.streak,
+              rank: p.rank
+            },
+            isLastQuestion
+          });
+        }
+      }
+      if (pIdx < sortedAll.length) {
+        setImmediate(sendLeaderboardChunks);
+      }
+    };
+    sendLeaderboardChunks();
+  }
+
+  async pauseQuiz(sessionId) {
+    const game = this.games.get(sessionId);
+    if (!game || game.state === 'podium' || game.state === 'finished' || game.state === 'paused') return;
+
+    this.clearGameTimer(sessionId);
+    game.pausedFromState = game.state;
+    game.pausedTimeLeft = game.state === 'question' ? Math.max(1, game.timeLeft || 1) : 0;
+    game.state = 'paused';
+
+    // Persist all joined players, buffered answers, and scores immediately
+    await db.flushSessionPlayers().catch(() => {});
+    await db.flushAnswers().catch(() => {});
+    const sorted = Array.from(game.players.values()).sort((a, b) => b.score - a.score);
+    sorted.forEach((p, idx) => { p.rank = idx + 1; });
+    await db.batchUpdateSessionPlayers(sorted).catch(() => {});
+
+    const pausedSnapshot = {
+      pausedFromState: game.pausedFromState,
+      pausedTimeLeft: game.pausedTimeLeft,
+      currentQIndex: game.currentQIndex,
+      isLocked: !!game.isLocked
+    };
+
+    try {
+      await db.query(
+        `UPDATE game_sessions SET status = 'paused', current_question_index = $1, paused_state = $2 WHERE id = $3`,
+        [game.currentQIndex, JSON.stringify(pausedSnapshot), sessionId]
+      );
+    } catch (err) {
+      console.error('Error saving paused session state:', err.message);
+    }
+
+    this.io.to(`session:${sessionId}`).emit('game-paused', {
+      pausedFromState: game.pausedFromState,
+      currentQIndex: game.currentQIndex,
+      totalQuestions: game.questions.length,
+      timeLeft: game.pausedTimeLeft
+    });
+  }
+
+  async resumeQuiz(sessionId) {
+    const game = this.games.get(sessionId);
+    if (!game || game.state !== 'paused') return;
+
+    await db.query(`UPDATE game_sessions SET status = 'active', paused_state = NULL WHERE id = $1`, [sessionId]).catch(() => {});
+
+    const prevState = game.pausedFromState;
+    game.pausedFromState = null;
+
+    if (prevState === 'question' && game.currentQIndex >= 0 && game.questions[game.currentQIndex]) {
+      const currentQ = game.questions[game.currentQIndex];
+      const remaining = Math.max(1, game.pausedTimeLeft || currentQ.time_limit || 20);
+      game.state = 'question';
+      game.timeLeft = remaining;
+      game.qStartTime = Date.now() - Math.max(0, ((currentQ.time_limit || 20) - remaining) * 1000);
+
+      const sanitizedOptions = (currentQ.options || []).map((o, idx) => ({
+        id: o.id,
+        option_text: o.option_text,
+        color_index: o.color_index !== undefined ? o.color_index : idx
       }));
 
-    const leaderboardPayload = {
-      leaderboard: sorted,
-      isLastQuestion: game.currentQIndex >= game.questions.length - 1
-    };
-    game.lastLeaderboardData = sorted;
+      this.io.to(`session:${sessionId}`).emit('question-start', {
+        questionIndex: game.currentQIndex,
+        totalQuestions: game.questions.length,
+        questionText: currentQ.question_text,
+        timeLimit: remaining,
+        qStartTime: Date.now(),
+        type: currentQ.type,
+        mediaUrl: currentQ.media_url,
+        options: sanitizedOptions
+      });
 
-    this.io.to(`session:${sessionId}`).emit('show-leaderboard', leaderboardPayload);
+      game.timer = setInterval(() => {
+        game.timeLeft -= 1;
+        this.io.to(`session:${sessionId}`).emit('timer-tick', {
+          timeLeft: game.timeLeft,
+          answeredCount: this.getAnsweredCount(game)
+        });
+        if (game.timeLeft <= 0) {
+          this.clearGameTimer(sessionId);
+          this.finishQuestion(sessionId);
+        }
+      }, 1000);
+      return;
+    }
+
+    if (prevState === 'result' && game.lastResultData) {
+      game.state = 'result';
+      this.io.to(`session:${sessionId}`).emit('question-result', game.lastResultData);
+      return;
+    }
+
+    if (prevState === 'leaderboard') {
+      this.showLeaderboard(sessionId);
+      return;
+    }
+
+    if (prevState === 'lobby') {
+      game.state = 'lobby';
+      this.broadcastLobbyUpdate(sessionId);
+      return;
+    }
+
+    // Default (e.g. paused during intro or resumed from dashboard): advance cleanly to next question
+    if (game.currentQIndex < 0) {
+      this.nextQuestion(sessionId);
+    } else {
+      // Re-run current question intro if paused during intro, otherwise advance to next question
+      if (prevState === 'intro') {
+        game.currentQIndex -= 1;
+      }
+      this.nextQuestion(sessionId);
+    }
+  }
+
+  async stopQuizEarly(sessionId) {
+    const game = this.games.get(sessionId);
+    if (!game || game.state === 'podium' || game.state === 'finished') return;
+    await this.showPodium(sessionId);
   }
 
   async showPodium(sessionId) {
