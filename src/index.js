@@ -118,9 +118,9 @@ io.on('connection', (socket) => {
   // 1. Participant joins a game lobby
   socket.on('join-lobby', async (payload, callback) => {
     try {
-      const { sessionId, pin, nickname, playerId } = payload && typeof payload === 'object' ? payload : {};
+      const { sessionId, pin, nickname, playerId, reconnectToken } = payload && typeof payload === 'object' ? payload : {};
       const targetId = sessionId || pin;
-      const res = await gameManager.addPlayer(targetId, socket, nickname, playerId);
+      const res = await gameManager.addPlayer(targetId, socket, nickname, playerId, reconnectToken);
       if (typeof callback === 'function') {
         callback(res);
       }
@@ -161,6 +161,10 @@ io.on('connection', (socket) => {
       socket.userId = decoded.userId;
 
       // Host joins main session room and dedicated host-only room (for answer counters & host controls)
+      if (game.hostCleanupTimer) {
+        clearTimeout(game.hostCleanupTimer);
+        game.hostCleanupTimer = null;
+      }
       socket.join(`session:${sessionId}`);
       socket.join(`session:${sessionId}:host`);
       socket.isHost = true;
@@ -289,6 +293,13 @@ io.on('connection', (socket) => {
     await gameManager.stopQuizEarly(sessionId);
   });
 
+  // 7.10 Host closes podium / exits after completion -> resets mobile participants
+  socket.on('host-close-podium', (payload) => {
+    const { sessionId } = payload && typeof payload === 'object' ? payload : {};
+    if (!socket.isHost || !sessionId || socket.hostSessionId !== sessionId) return;
+    gameManager.closePodium(sessionId);
+  });
+
   // 8. Participant submits an answer (strictly bound to this socket's joined player & session)
   socket.on('submit-answer', async (payload, callback) => {
     try {
@@ -307,7 +318,20 @@ io.on('connection', (socket) => {
 
   // Disconnect handler - keep players in memory so mobile reconnects don't lose state
   socket.on('disconnect', (reason) => {
-    // Player remains registered so they can reconnect without duplicate avatars
+    if (socket.isHost && socket.hostSessionId) {
+      const game = gameManager.getGame(socket.hostSessionId);
+      if (game && game.state === 'podium') {
+        const sid = socket.hostSessionId;
+        if (game.hostCleanupTimer) clearTimeout(game.hostCleanupTimer);
+        game.hostCleanupTimer = setTimeout(() => {
+          const current = gameManager.getGame(sid);
+          if (current && current.state === 'podium') {
+            gameManager.closePodium(sid);
+          }
+        }, 5000);
+        if (game.hostCleanupTimer.unref) game.hostCleanupTimer.unref();
+      }
+    }
     console.log(`[Socket] Client disconnected (${socket.id}): ${reason}`);
   });
 });

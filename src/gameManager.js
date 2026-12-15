@@ -53,6 +53,7 @@ class GameManager {
       lobbyUpdateTimer: null,
       answerCountTimer: null,
       cleanupTimer: null,
+      hostCleanupTimer: null,
       timeLeft: data.pausedTimeLeft || 0,
       qStartTime: null,
       answerStats: [0, 0, 0, 0], // counts per color_index
@@ -66,6 +67,7 @@ class GameManager {
         game.players.set(p.id, {
           id: p.id,
           socketId: null,
+          reconnectToken: null,
           nickname: p.nickname,
           score: p.score || 0,
           streak: p.streak || 0,
@@ -131,9 +133,6 @@ class GameManager {
 
   buildSanitizedQuestion(game) {
     if (game.currentQIndex < 0 || !game.questions[game.currentQIndex]) return null;
-    if (typeof optionId !== 'string') {
-      return { success: false, error: 'Invalid option selected' };
-    }
     const currentQ = game.questions[game.currentQIndex];
     const sanitizedOptions = (currentQ.options || []).map((o, idx) => ({
       id: o.id,
@@ -178,7 +177,8 @@ class GameManager {
         id: player.id,
         nickname: player.nickname,
         sessionId: game.id,
-        pin: game.pin
+        pin: game.pin,
+        reconnectToken: player.reconnectToken
       },
       quizTitle: game.quiz?.title || 'Live Quiz',
       playerCount: game.players.size,
@@ -202,7 +202,7 @@ class GameManager {
     };
   }
 
-  async addPlayer(sessionId, socket, nickname, existingPlayerId = null) {
+  async addPlayer(sessionId, socket, nickname, existingPlayerId = null, reconnectToken = null) {
     let game = this.games.get(sessionId);
     if (!game) {
       // Try finding by PIN or check active
@@ -220,16 +220,25 @@ class GameManager {
 
     const cleanName = (typeof nickname === 'string' ? nickname : 'Player').trim().slice(0, 30) || 'Player';
 
-    // 1. Only re-attach if the client presents their matching existingPlayerId,
-    // or if this player was restored from a paused DB session with no active socket yet.
+    // 1. Re-attach existing player ONLY if their cryptographic reconnectToken matches
+    // (or if this player was restored from a paused DB session with no active token/socket yet).
     let player = null;
     if (existingPlayerId && typeof existingPlayerId === 'string' && game.players.has(existingPlayerId)) {
-      player = game.players.get(existingPlayerId);
-    } else {
+      const candidate = game.players.get(existingPlayerId);
+      if (candidate.reconnectToken === null || (typeof reconnectToken === 'string' && candidate.reconnectToken === reconnectToken)) {
+        player = candidate;
+        if (!player.reconnectToken) {
+          player.reconnectToken = crypto.randomBytes(16).toString('hex');
+        }
+      }
+    }
+
+    if (!player) {
       for (const p of game.players.values()) {
         if (p.nickname.toLowerCase() === cleanName.toLowerCase()) {
-          if (p.socketId === null) {
+          if (p.socketId === null && p.reconnectToken === null) {
             player = p;
+            player.reconnectToken = crypto.randomBytes(16).toString('hex');
             break;
           }
           return { success: false, error: 'That nickname is already taken in this session. Please choose another.' };
@@ -252,11 +261,13 @@ class GameManager {
       return this.buildPlayerJoinState(game, player);
     }
 
-    // 2. New player: Assign UUID immediately in memory & batch-persist in DB for 1000+ concurrent joins
+    // 2. New player: Assign UUID + cryptographic reconnectToken immediately in memory
     const playerId = crypto.randomUUID();
+    const newReconnectToken = crypto.randomBytes(16).toString('hex');
     player = {
       id: playerId,
       socketId: socket.id,
+      reconnectToken: newReconnectToken,
       nickname: cleanName,
       score: 0,
       streak: 0,
@@ -557,9 +568,12 @@ class GameManager {
     await db.flushSessionPlayers().catch(() => {});
     db.flushAnswers().catch(() => {});
 
-    // Compute updated ranks in memory
+    // Compute updated ranks in memory and reset streak for players who missed this question
     const sortedPlayers = Array.from(game.players.values()).sort((a, b) => b.score - a.score);
     sortedPlayers.forEach((p, idx) => {
+      if (p.currentAnswer === null) {
+        p.streak = 0;
+      }
       p.rank = idx + 1;
     });
 
@@ -837,12 +851,35 @@ class GameManager {
       console.error('Error finalizing session in DB:', err);
     }
 
-    // Free RAM on free-plan instances 15 minutes after podium completes
+    // Free RAM on free-plan instances 5 minutes after podium completes
     if (game.cleanupTimer) clearTimeout(game.cleanupTimer);
     game.cleanupTimer = setTimeout(() => {
-      this.games.delete(sessionId);
-    }, 15 * 60 * 1000);
+      this.closePodium(sessionId);
+    }, 5 * 60 * 1000);
     if (game.cleanupTimer.unref) game.cleanupTimer.unref();
+  }
+
+  closePodium(sessionId) {
+    const game = this.games.get(sessionId);
+    if (!game) return;
+    this.clearGameTimer(sessionId);
+    if (game.cleanupTimer) {
+      clearTimeout(game.cleanupTimer);
+      game.cleanupTimer = null;
+    }
+    if (game.hostCleanupTimer) {
+      clearTimeout(game.hostCleanupTimer);
+      game.hostCleanupTimer = null;
+    }
+    if (game.lobbyUpdateTimer) {
+      clearTimeout(game.lobbyUpdateTimer);
+      game.lobbyUpdateTimer = null;
+    }
+    game.state = 'finished';
+    if (this.io) {
+      this.io.to(`session:${sessionId}`).emit('game-ended');
+    }
+    this.games.delete(sessionId);
   }
 
   async kickPlayer(sessionId, playerId) {
@@ -902,6 +939,10 @@ class GameManager {
       if (game.cleanupTimer) {
         clearTimeout(game.cleanupTimer);
         game.cleanupTimer = null;
+      }
+      if (game.hostCleanupTimer) {
+        clearTimeout(game.hostCleanupTimer);
+        game.hostCleanupTimer = null;
       }
       game.state = 'finished';
       await db.flushSessionPlayers().catch(() => {});
