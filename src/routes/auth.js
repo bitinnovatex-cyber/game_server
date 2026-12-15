@@ -1,9 +1,16 @@
 const express = require('express');
+const crypto = require('crypto');
 const jwt = require('jsonwebtoken');
 const bcrypt = require('bcryptjs');
 const db = require('../db');
 const emailService = require('../emailService');
-const { requireAuth, requireSuperAdmin, invalidateUserStatusCache } = require('../middleware/auth');
+const { getJwtSecret, requireAuth, requireSuperAdmin, invalidateUserStatusCache } = require('../middleware/auth');
+
+function safeCompareStrings(a, b) {
+  const hashA = crypto.createHash('sha256').update(String(a)).digest();
+  const hashB = crypto.createHash('sha256').update(String(b)).digest();
+  return crypto.timingSafeEqual(hashA, hashB);
+}
 
 const router = express.Router();
 
@@ -13,16 +20,20 @@ const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 // 1. PUBLIC: User/Admin Signup
 router.post('/signup', async (req, res) => {
   try {
-    const { email, password } = req.body;
+    const { email, password } = req.body || {};
 
-    if (!email || !email.trim() || !EMAIL_REGEX.test(email.trim())) {
+    if (typeof email !== 'string' || !email.trim() || email.trim().length > 255 || !EMAIL_REGEX.test(email.trim())) {
       return res.status(400).json({ error: 'A valid email address is required' });
     }
-    if (!password || password.length < 6) {
-      return res.status(400).json({ error: 'Password must be at least 6 characters' });
+    if (typeof password !== 'string' || password.length < 6 || password.length > 128) {
+      return res.status(400).json({ error: 'Password must be between 6 and 128 characters' });
     }
 
     const cleanEmail = email.trim().toLowerCase();
+    const adminUsername = (process.env.ADMIN_USERNAME || 'admin').trim().toLowerCase();
+    if (cleanEmail === adminUsername) {
+      return res.status(403).json({ error: 'This identifier is reserved.' });
+    }
 
     // Check if email already registered
     const existing = await db.query('SELECT id FROM users WHERE email = $1', [cleanEmail]);
@@ -63,20 +74,21 @@ router.post('/signup', async (req, res) => {
 // 2. PUBLIC: Login for Super Admin and Approved Users
 router.post('/login', async (req, res) => {
   try {
-    const { email, username, password } = req.body;
-    const loginIdentifier = (email || username || '').trim().toLowerCase();
-    const adminUsername = (process.env.ADMIN_USERNAME || 'admin').toLowerCase();
+    const { email, username, password } = req.body || {};
+    const rawIdentifier = typeof email === 'string' ? email : (typeof username === 'string' ? username : '');
+    const loginIdentifier = rawIdentifier.trim().toLowerCase();
+    const adminUsername = (process.env.ADMIN_USERNAME || 'admin').trim().toLowerCase();
     const adminPassword = process.env.ADMIN_PASSWORD || 'admin123';
 
-    if (!loginIdentifier || !password) {
+    if (!loginIdentifier || typeof password !== 'string' || !password || password.length > 128) {
       return res.status(400).json({ error: 'Email/Username and password are required' });
     }
 
-    // A. Check Super Admin credentials from .env
-    if (loginIdentifier === adminUsername && password === adminPassword) {
+    // A. Check Super Admin credentials from .env using constant-time comparison
+    if (safeCompareStrings(loginIdentifier, adminUsername) && safeCompareStrings(password, adminPassword)) {
       const token = jwt.sign(
         { userId: 'superadmin', email: process.env.ADMIN_USERNAME || 'admin', role: 'superadmin', status: 'approved' },
-        process.env.JWT_SECRET || 'fallback_secret',
+        getJwtSecret(),
         { expiresIn: '7d' }
       );
       return res.json({
@@ -121,7 +133,7 @@ router.post('/login', async (req, res) => {
     // Sign JWT token for approved user
     const token = jwt.sign(
       { userId: user.id, email: user.email, role: user.role || 'admin', status: user.status },
-      process.env.JWT_SECRET || 'fallback_secret',
+      getJwtSecret(),
       { expiresIn: '7d' }
     );
 
@@ -145,7 +157,12 @@ router.post('/login', async (req, res) => {
 router.get('/me', requireAuth, (req, res) => {
   res.json({
     authenticated: true,
-    user: req.user
+    user: {
+      userId: req.user.userId,
+      email: req.user.email,
+      role: req.user.role,
+      status: req.user.status
+    }
   });
 });
 

@@ -1,5 +1,5 @@
 const express = require('express');
-const { requireAuth } = require('../middleware/auth');
+const { requireAuth, requireSuperAdmin } = require('../middleware/auth');
 const db = require('../db');
 const gameManager = require('../gameManager');
 
@@ -75,8 +75,8 @@ router.get(['/pin/:pin', '/lookup/:pin'], async (req, res) => {
 });
 
 
-// 1.1 PUBLIC: Legacy check if any active quiz exists (kept for compatibility)
-router.get('/active', async (req, res) => {
+// 1.1 SUPER ADMIN: Check if any active quiz exists (never expose PINs publicly)
+router.get('/active', requireAuth, requireSuperAdmin, async (req, res) => {
   try {
     const memoryGame = gameManager.getActiveGame();
     if (memoryGame) {
@@ -181,7 +181,13 @@ router.post('/launch', requireAuth, async (req, res) => {
     });
 
     // Close any previous open session for THIS quiz only (allowing other hosts to run concurrently)
-    await db.query(`UPDATE game_sessions SET status = 'finished', ended_at = NOW() WHERE quiz_id = $1 AND status IN ('lobby', 'active')`, [quiz_id]);
+    const closedPrev = await db.query(
+      `UPDATE game_sessions SET status = 'finished', ended_at = NOW() WHERE quiz_id = $1 AND status IN ('lobby', 'active') RETURNING id`,
+      [quiz_id]
+    );
+    for (const row of closedPrev.rows) {
+      await gameManager.endGame(row.id);
+    }
 
     // Generate unique 6-digit game PIN (non-colliding)
     let pin = '';
@@ -330,6 +336,7 @@ router.get('/:id/report', requireAuth, async (req, res) => {
     if (req.user.role !== 'superadmin' && session.quiz_owner_id !== req.user.userId) {
       return res.status(403).json({ error: 'Unauthorized: You can only view reports for your own quizzes.' });
     }
+    delete session.quiz_owner_id;
 
     // Players in this session ordered by score
     const playersRes = await db.query(`

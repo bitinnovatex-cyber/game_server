@@ -17,31 +17,32 @@ function parseTimeLimit(val) {
 }
 
 async function insertQuestionsAndOptions(client, quizId, questions) {
-  for (let i = 0; i < questions.length; i++) {
-    const q = questions[i];
+  const safeQuestions = questions.slice(0, 100);
+  for (let i = 0; i < safeQuestions.length; i++) {
+    const q = safeQuestions[i] || {};
     const qRes = await client.query(
       `INSERT INTO questions (quiz_id, question_text, type, time_limit, points, slide_order, media_url)
        VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id`,
       [
         quizId,
-        q.question_text || 'Untitled Question',
-        q.type || 'quiz_4',
+        String(q.question_text || 'Untitled Question').slice(0, 1000),
+        q.type === 'quiz_2' ? 'quiz_2' : 'quiz_4',
         parseTimeLimit(q.time_limit),
         parsePoints(q.points),
         i,
-        q.media_url || ''
+        String(q.media_url || '').slice(0, 2000)
       ]
     );
     const questionId = qRes.rows[0].id;
 
-    const opts = Array.isArray(q.options) ? q.options : [];
+    const opts = Array.isArray(q.options) ? q.options.slice(0, 4) : [];
     for (let j = 0; j < opts.length; j++) {
-      const opt = opts[j];
-      const colorIndex = Number.isInteger(opt.color_index) ? opt.color_index : j;
+      const opt = opts[j] || {};
+      const colorIndex = Number.isInteger(opt.color_index) && opt.color_index >= 0 && opt.color_index < 4 ? opt.color_index : j;
       await client.query(
         `INSERT INTO options (question_id, option_text, is_correct, color_index)
          VALUES ($1, $2, $3, $4)`,
-        [questionId, opt.option_text || '', !!opt.is_correct, colorIndex]
+        [questionId, String(opt.option_text || '').slice(0, 500), !!opt.is_correct, colorIndex]
       );
     }
   }
@@ -144,10 +145,13 @@ router.post('/', requireAuth, async (req, res) => {
     return res.status(403).json({ error: 'Super Admin has read-only access to quizzes. Please use an Admin account to create quizzes.' });
   }
 
-  const { title, description, cover_image, questions = [] } = req.body;
-  if (!title || !title.trim()) {
+  const { title, description, cover_image, questions = [] } = req.body || {};
+  if (typeof title !== 'string' || !title.trim()) {
     return res.status(400).json({ error: 'Title is required' });
   }
+  const cleanTitle = title.trim().slice(0, 255);
+  const cleanDesc = typeof description === 'string' ? description.slice(0, 2000) : '';
+  const cleanCover = typeof cover_image === 'string' ? cover_image.slice(0, 2000) : '';
 
   const client = await db.pool.connect();
   try {
@@ -156,7 +160,7 @@ router.post('/', requireAuth, async (req, res) => {
     const quizRes = await client.query(
       `INSERT INTO quizzes (title, description, cover_image, user_id) 
        VALUES ($1, $2, $3, $4) RETURNING *`,
-      [title.trim(), description || '', cover_image || '', req.user.userId]
+      [cleanTitle, cleanDesc, cleanCover, req.user.userId]
     );
     const newQuiz = quizRes.rows[0];
 
@@ -184,11 +188,14 @@ router.put('/:id', requireAuth, async (req, res) => {
   if (!UUID_REGEX.test(id)) {
     return res.status(400).json({ error: 'Invalid quiz ID format' });
   }
-  const { title, description, cover_image, questions = [] } = req.body;
+  const { title, description, cover_image, questions = [] } = req.body || {};
 
-  if (!title || !title.trim()) {
+  if (typeof title !== 'string' || !title.trim()) {
     return res.status(400).json({ error: 'Title is required' });
   }
+  const cleanTitle = title.trim().slice(0, 255);
+  const cleanDesc = typeof description === 'string' ? description.slice(0, 2000) : '';
+  const cleanCover = typeof cover_image === 'string' ? cover_image.slice(0, 2000) : '';
 
   // Verify ownership
   const checkOwner = await db.query('SELECT user_id FROM quizzes WHERE id = $1', [id]);
@@ -206,7 +213,7 @@ router.put('/:id', requireAuth, async (req, res) => {
     await client.query(
       `UPDATE quizzes SET title = $1, description = $2, cover_image = $3, updated_at = NOW()
        WHERE id = $4 AND user_id = $5`,
-      [title.trim(), description || '', cover_image || '', id, req.user.userId]
+      [cleanTitle, cleanDesc, cleanCover, id, req.user.userId]
     );
 
     // Delete old questions (options cascade deleted)
@@ -245,7 +252,7 @@ router.delete('/:id', requireAuth, async (req, res) => {
       return res.status(403).json({ error: 'Unauthorized: You can only delete your own quizzes.' });
     }
 
-    await db.query('DELETE FROM quizzes WHERE id = $1', [id]);
+    await db.query('DELETE FROM quizzes WHERE id = $1 AND user_id = $2', [id, req.user.userId]);
     res.json({ success: true, message: 'Quiz deleted successfully' });
   } catch (err) {
     console.error('Error deleting quiz:', err);
@@ -255,19 +262,20 @@ router.delete('/:id', requireAuth, async (req, res) => {
 
 // 6. AI Question Generator using Gemini API
 router.post('/generate-ai', requireAuth, async (req, res) => {
-  const { topic, count = 5, type = 'quiz_4' } = req.body;
+  const { topic, count = 5, type = 'quiz_4' } = req.body || {};
   const apiKey = process.env.gemini_api_key;
 
   if (!apiKey) {
     return res.status(500).json({ error: 'Gemini API key is not configured in environment' });
   }
-  if (!topic || !topic.trim()) {
+  if (typeof topic !== 'string' || !topic.trim()) {
     return res.status(400).json({ error: 'Topic or content prompt is required' });
   }
+  const cleanTopic = topic.trim().slice(0, 5000);
 
   const numQuestions = Math.min(Math.max(parseInt(count, 10) || 5, 1), 50);
   const prompt = `You are a quiz master creating an engaging, high-energy live quiz for PS SkillSift.
-Topic/Source Material: "${topic}".
+Topic/Source Material: "${cleanTopic}".
 Generate ${numQuestions} engaging, accurate questions.
 Question Type: ${type === 'quiz_2' ? 'True/False (2 choices)' : 'Multiple Choice (4 choices)'}.
 

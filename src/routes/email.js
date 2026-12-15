@@ -1,13 +1,13 @@
 const express = require('express');
-const { requireAuth } = require('../middleware/auth');
+const { requireAuth, requireSuperAdmin } = require('../middleware/auth');
 const db = require('../db');
 const emailService = require('../emailService');
 
 const router = express.Router();
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-// 1. Check email service configuration & optional live verification
-router.get('/status', requireAuth, async (req, res) => {
+// 1. Check email service configuration & optional live verification (Super Admin only)
+router.get('/status', requireAuth, requireSuperAdmin, async (req, res) => {
   const configured = emailService.isConfigured();
   const mode = emailService.getTransportMode();
   const sender = (process.env.EMAIL || '').trim();
@@ -24,8 +24,8 @@ router.get('/status', requireAuth, async (req, res) => {
   });
 });
 
-// 2. Send custom/broadcast email from Admin or Super Admin dashboard
-router.post('/send', requireAuth, async (req, res) => {
+// 2. Send custom/broadcast email (Super Admin only — protects sender Gmail account)
+router.post('/send', requireAuth, requireSuperAdmin, async (req, res) => {
   if (!emailService.isConfigured()) {
     return res.status(503).json({ error: 'Email service is not configured on the server.' });
   }
@@ -56,8 +56,8 @@ router.post('/send', requireAuth, async (req, res) => {
   }
 });
 
-// 3. Email a completed session report
-router.post('/session-report/:sessionId', requireAuth, async (req, res) => {
+// 3. Email a completed session report (Super Admin only)
+router.post('/session-report/:sessionId', requireAuth, requireSuperAdmin, async (req, res) => {
   if (!emailService.isConfigured()) {
     return res.status(503).json({ error: 'Email service is not configured on the server.' });
   }

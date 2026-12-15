@@ -3,7 +3,6 @@ const express = require('express');
 const http = require('http');
 const { Server } = require('socket.io');
 const cors = require('cors');
-const jwt = require('jsonwebtoken');
 const path = require('path');
 require('dotenv').config({ path: path.join(__dirname, '..', '.env') });
 
@@ -13,6 +12,7 @@ const authRoutes = require('./routes/auth');
 const quizRoutes = require('./routes/quizzes');
 const sessionRoutes = require('./routes/sessions');
 const emailRoutes = require('./routes/email');
+const { verifyAuthToken } = require('./middleware/auth');
 const { createRateLimiter } = require('./middleware/rateLimit');
 
 const app = express();
@@ -36,8 +36,14 @@ const io = new Server(server, {
 
 gameManager.setIO(io);
 
-// Middleware
+// Middleware & Security Headers
 app.use(cors({ origin: '*' }));
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  next();
+});
 app.use(express.json({ limit: '10mb' }));
 
 // Health check (optional ?db=1 keeps Supabase awake via uptime monitor)
@@ -73,11 +79,21 @@ app.use('/api/quizzes', quizRoutes);
 app.use('/api/sessions', sessionRoutes);
 app.use('/api/email', emailLimiter, emailRoutes);
 
+// Global error handler (prevents malformed JSON or unexpected errors from leaking stack traces)
+app.use((err, req, res, next) => {
+  if (err && err.type === 'entity.parse.failed') {
+    return res.status(400).json({ error: 'Invalid JSON request body' });
+  }
+  console.error('Unhandled HTTP error:', err?.message || err);
+  res.status(500).json({ error: 'Internal server error' });
+});
+
 // Socket.io Real-time Handlers
 io.on('connection', (socket) => {
   // 1. Participant joins a game lobby
-  socket.on('join-lobby', async ({ sessionId, pin, nickname, playerId }, callback) => {
+  socket.on('join-lobby', async (payload, callback) => {
     try {
+      const { sessionId, pin, nickname, playerId } = payload && typeof payload === 'object' ? payload : {};
       const targetId = sessionId || pin;
       const res = await gameManager.addPlayer(targetId, socket, nickname, playerId);
       if (typeof callback === 'function') {
@@ -90,103 +106,118 @@ io.on('connection', (socket) => {
   });
 
   // 2. Host joins room to control game
-  socket.on('host-join', ({ sessionId, token }, callback) => {
-    const game = gameManager.getGame(sessionId);
-    if (!game) {
-      if (typeof callback === 'function') callback({ success: false, error: 'Session not active' });
-      return;
-    }
-
-    // Verify host authentication and quiz ownership
-    if (!token) {
-      if (typeof callback === 'function') callback({ success: false, error: 'Unauthorized: Missing host token' });
-      return;
-    }
+  socket.on('host-join', async (payload, callback) => {
     try {
-      const decoded = jwt.verify(token, process.env.JWT_SECRET || 'fallback_secret');
-      if (decoded.role === 'superadmin' || (game.quiz?.user_id && game.quiz.user_id !== decoded.userId)) {
+      const { sessionId, token } = payload && typeof payload === 'object' ? payload : {};
+      const game = gameManager.getGame(sessionId);
+      if (!game) {
+        if (typeof callback === 'function') callback({ success: false, error: 'Session not active' });
+        return;
+      }
+
+      // Verify host authentication, active DB approval status, and quiz ownership
+      if (!token) {
+        if (typeof callback === 'function') callback({ success: false, error: 'Unauthorized: Missing host token' });
+        return;
+      }
+
+      let decoded;
+      try {
+        decoded = await verifyAuthToken(token);
+      } catch (err) {
+        if (typeof callback === 'function') callback({ success: false, error: 'Unauthorized: Invalid or expired token' });
+        return;
+      }
+
+      if (decoded.role === 'superadmin' || !game.quiz?.user_id || game.quiz.user_id !== decoded.userId) {
         if (typeof callback === 'function') callback({ success: false, error: 'Unauthorized to host this session' });
         return;
       }
       socket.userId = decoded.userId;
+
+      // Host joins main session room and dedicated host-only room (for answer counters & host controls)
+      socket.join(`session:${sessionId}`);
+      socket.join(`session:${sessionId}:host`);
+      socket.isHost = true;
+      socket.hostSessionId = sessionId;
+      console.log(`[Socket] Host connected for session ${sessionId}`);
+
+      // Send current game state to host
+      const playerList = Array.from(game.players.values()).map(p => ({
+        id: p.id,
+        nickname: p.nickname,
+        score: p.score
+      }));
+
+      const currentQData = gameManager.buildSanitizedQuestion(game);
+
+      if (typeof callback === 'function') {
+        callback({
+          success: true,
+          game: {
+            id: game.id,
+            pin: game.pin,
+            title: game.quiz.title,
+            state: game.state,
+            playerCount: playerList.length,
+            players: playerList,
+            currentQIndex: game.currentQIndex,
+            totalQuestions: game.questions.length,
+            currentQuestion: currentQData,
+            timeLeft: game.timeLeft,
+            answeredCount: gameManager.getAnsweredCount(game),
+            resultData: game.state === 'result' ? game.lastResultData : null,
+            leaderboard: game.state === 'leaderboard' ? (game.lastLeaderboardData || []) : [],
+            isLastQuestion: game.currentQIndex >= game.questions.length - 1,
+            podiumData: game.state === 'podium' ? game.lastPodiumData : null
+          }
+        });
+      }
     } catch (err) {
-      if (typeof callback === 'function') callback({ success: false, error: 'Unauthorized: Invalid or expired token' });
-      return;
-    }
-
-    // Host joins main session room and dedicated host-only room (for answer counters & host controls)
-    socket.join(`session:${sessionId}`);
-    socket.join(`session:${sessionId}:host`);
-    socket.isHost = true;
-    socket.hostSessionId = sessionId;
-    console.log(`[Socket] Host connected for session ${sessionId}`);
-
-    // Send current game state to host
-    const playerList = Array.from(game.players.values()).map(p => ({
-      id: p.id,
-      nickname: p.nickname,
-      score: p.score
-    }));
-
-    const currentQData = gameManager.buildSanitizedQuestion(game);
-
-    if (typeof callback === 'function') {
-      callback({
-        success: true,
-        game: {
-          id: game.id,
-          pin: game.pin,
-          title: game.quiz.title,
-          state: game.state,
-          playerCount: playerList.length,
-          players: playerList,
-          currentQIndex: game.currentQIndex,
-          totalQuestions: game.questions.length,
-          currentQuestion: currentQData,
-          timeLeft: game.timeLeft,
-          answeredCount: gameManager.getAnsweredCount(game),
-          resultData: game.state === 'result' ? game.lastResultData : null,
-          leaderboard: game.state === 'leaderboard' ? (game.lastLeaderboardData || []) : [],
-          isLastQuestion: game.currentQIndex >= game.questions.length - 1,
-          podiumData: game.state === 'podium' ? game.lastPodiumData : null
-        }
-      });
+      console.error('Socket host-join error:', err);
+      if (typeof callback === 'function') callback({ success: false, error: 'Host join failed' });
     }
   });
 
   // 3. Host starts quiz
-  socket.on('host-start-quiz', ({ sessionId }) => {
-    if (!socket.isHost || socket.hostSessionId !== sessionId) return;
+  socket.on('host-start-quiz', (payload) => {
+    const { sessionId } = payload && typeof payload === 'object' ? payload : {};
+    if (!socket.isHost || !sessionId || socket.hostSessionId !== sessionId) return;
     gameManager.startQuiz(sessionId);
   });
 
   // 4. Host triggers next question
-  socket.on('host-next-question', ({ sessionId }) => {
-    if (!socket.isHost || socket.hostSessionId !== sessionId) return;
+  socket.on('host-next-question', (payload) => {
+    const { sessionId } = payload && typeof payload === 'object' ? payload : {};
+    if (!socket.isHost || !sessionId || socket.hostSessionId !== sessionId) return;
     gameManager.nextQuestion(sessionId);
   });
 
   // 5. Host skips / ends question early
-  socket.on('host-skip-question', ({ sessionId }) => {
-    if (!socket.isHost || socket.hostSessionId !== sessionId) return;
+  socket.on('host-skip-question', (payload) => {
+    const { sessionId } = payload && typeof payload === 'object' ? payload : {};
+    if (!socket.isHost || !sessionId || socket.hostSessionId !== sessionId) return;
     gameManager.finishQuestion(sessionId);
   });
 
   // 6. Host shows leaderboard
-  socket.on('host-show-leaderboard', ({ sessionId }) => {
-    if (!socket.isHost || socket.hostSessionId !== sessionId) return;
+  socket.on('host-show-leaderboard', (payload) => {
+    const { sessionId } = payload && typeof payload === 'object' ? payload : {};
+    if (!socket.isHost || !sessionId || socket.hostSessionId !== sessionId) return;
     gameManager.showLeaderboard(sessionId);
   });
 
   // 7. Host shows final podium
-  socket.on('host-show-podium', ({ sessionId }) => {
-    if (!socket.isHost || socket.hostSessionId !== sessionId) return;
+  socket.on('host-show-podium', (payload) => {
+    const { sessionId } = payload && typeof payload === 'object' ? payload : {};
+    if (!socket.isHost || !sessionId || socket.hostSessionId !== sessionId) return;
     gameManager.showPodium(sessionId);
   });
 
   // 7.5 Host kicks a player from the game
-  socket.on('host-kick-player', async ({ sessionId, playerId }, callback) => {
-    if (!socket.isHost || socket.hostSessionId !== sessionId) {
+  socket.on('host-kick-player', async (payload, callback) => {
+    const { sessionId, playerId } = payload && typeof payload === 'object' ? payload : {};
+    if (!socket.isHost || !sessionId || socket.hostSessionId !== sessionId) {
       if (typeof callback === 'function') callback({ success: false, error: 'Unauthorized host action' });
       return;
     }
@@ -199,10 +230,15 @@ io.on('connection', (socket) => {
     }
   });
 
-  // 8. Participant submits an answer
-  socket.on('submit-answer', async ({ sessionId, playerId, optionId }, callback) => {
+  // 8. Participant submits an answer (strictly bound to this socket's joined player & session)
+  socket.on('submit-answer', async (payload, callback) => {
     try {
-      const res = await gameManager.submitAnswer(sessionId, playerId, optionId);
+      const { sessionId, playerId, optionId } = payload && typeof payload === 'object' ? payload : {};
+      if (!socket.sessionId || !socket.playerId || sessionId !== socket.sessionId || playerId !== socket.playerId) {
+        if (typeof callback === 'function') callback({ success: false, error: 'Unauthorized player submission' });
+        return;
+      }
+      const res = await gameManager.submitAnswer(socket.sessionId, socket.playerId, optionId);
       if (typeof callback === 'function') callback(res);
     } catch (err) {
       console.error('Socket submit-answer error:', err);

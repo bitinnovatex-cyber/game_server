@@ -90,6 +90,9 @@ class GameManager {
 
   buildSanitizedQuestion(game) {
     if (game.currentQIndex < 0 || !game.questions[game.currentQIndex]) return null;
+    if (typeof optionId !== 'string') {
+      return { success: false, error: 'Invalid option selected' };
+    }
     const currentQ = game.questions[game.currentQIndex];
     const sanitizedOptions = (currentQ.options || []).map((o, idx) => ({
       id: o.id,
@@ -165,17 +168,17 @@ class GameManager {
       return { success: false, error: 'Quiz session not found or inactive' };
     }
 
-    const cleanName = (nickname || 'Player').trim().slice(0, 30);
+    const cleanName = (typeof nickname === 'string' ? nickname : 'Player').trim().slice(0, 30) || 'Player';
 
-    // 1. Check if player with this ID or identical Nickname already exists
+    // 1. Only re-attach if the client presents their matching existingPlayerId.
+    // Reject fresh joins using an already-taken nickname so nobody can hijack another player's session.
     let player = null;
-    if (existingPlayerId && game.players.has(existingPlayerId)) {
+    if (existingPlayerId && typeof existingPlayerId === 'string' && game.players.has(existingPlayerId)) {
       player = game.players.get(existingPlayerId);
     } else {
       for (const p of game.players.values()) {
         if (p.nickname.toLowerCase() === cleanName.toLowerCase()) {
-          player = p;
-          break;
+          return { success: false, error: 'That nickname is already taken in this session. Please choose another.' };
         }
       }
     }
@@ -290,6 +293,9 @@ class GameManager {
       return;
     }
 
+    if (typeof optionId !== 'string') {
+      return { success: false, error: 'Invalid option selected' };
+    }
     const currentQ = game.questions[game.currentQIndex];
     game.state = 'intro';
     game.answerStats = [0, 0, 0, 0];
@@ -324,6 +330,9 @@ class GameManager {
     const game = this.games.get(sessionId);
     if (!game || game.state !== 'intro') return;
 
+    if (typeof optionId !== 'string') {
+      return { success: false, error: 'Invalid option selected' };
+    }
     const currentQ = game.questions[game.currentQIndex];
     game.state = 'question';
     game.timeLeft = currentQ.time_limit || 20;
@@ -400,6 +409,9 @@ class GameManager {
       return { success: false, error: 'Already answered' };
     }
 
+    if (typeof optionId !== 'string') {
+      return { success: false, error: 'Invalid option selected' };
+    }
     const currentQ = game.questions[game.currentQIndex];
     const timeTakenMs = Math.max(0, Date.now() - game.qStartTime);
     const chosenOption = (currentQ.options || []).find(o => o.id === optionId);
@@ -480,6 +492,9 @@ class GameManager {
     this.clearGameTimer(sessionId);
     game.state = 'result';
 
+    if (typeof optionId !== 'string') {
+      return { success: false, error: 'Invalid option selected' };
+    }
     const currentQ = game.questions[game.currentQIndex];
     const correctOptions = (currentQ.options || []).filter(o => o.is_correct);
     const correctOptionIds = correctOptions.map(o => o.id);
