@@ -342,7 +342,7 @@ class GameManager {
 
   async startQuiz(sessionId) {
     const game = this.games.get(sessionId);
-    if (!game || game.questions.length === 0) return;
+    if (!game || game.state !== 'lobby' || game.questions.length === 0) return;
 
     console.log(`[GameManager] Starting quiz for session ${sessionId}`);
     await db.query(`UPDATE game_sessions SET status = 'active' WHERE id = $1`, [sessionId]);
@@ -363,9 +363,6 @@ class GameManager {
       return;
     }
 
-    if (typeof optionId !== 'string') {
-      return { success: false, error: 'Invalid option selected' };
-    }
     const currentQ = game.questions[game.currentQIndex];
     game.state = 'intro';
     game.answerStats = [0, 0, 0, 0];
@@ -401,9 +398,6 @@ class GameManager {
     const game = this.games.get(sessionId);
     if (!game || game.state !== 'intro') return;
 
-    if (typeof optionId !== 'string') {
-      return { success: false, error: 'Invalid option selected' };
-    }
     const currentQ = game.questions[game.currentQIndex];
     game.state = 'question';
     game.timeLeft = currentQ.time_limit || 20;
@@ -762,6 +756,7 @@ class GameManager {
       }));
 
       this.io.to(`session:${sessionId}`).emit('question-start', {
+        sessionId,
         questionIndex: game.currentQIndex,
         totalQuestions: game.questions.length,
         questionText: currentQ.question_text,
@@ -775,6 +770,7 @@ class GameManager {
       game.timer = setInterval(() => {
         game.timeLeft -= 1;
         this.io.to(`session:${sessionId}`).emit('timer-tick', {
+          sessionId,
           timeLeft: game.timeLeft,
           answeredCount: this.getAnsweredCount(game)
         });

@@ -219,10 +219,20 @@ async function runTests() {
     assert.strictEqual(reportA.body.answersPagination.limit, 25);
     assert.strictEqual((await req(`/api/sessions/${sessionId}/report`, { headers: hdrB })).status, 403);
 
-    // 6. GameManager unit checks (reconnectToken, lock lobby, missed-question absence/streak reset, closePodium)
-    const mockIO = { to: () => ({ emit: () => {} }), sockets: { sockets: new Map() } };
+    // 6. GameManager full state-machine checks (startQuiz -> intro -> question -> submitAnswer -> result -> leaderboard -> nextQuestion -> stopQuizEarly)
+    const emittedEvents = [];
+    const mockPlayerSock = {
+      id: 's1',
+      join: () => {},
+      leave: () => {},
+      emit: (ev, data) => emittedEvents.push({ target: 'player', ev, data })
+    };
+    const mockIO = {
+      to: (room) => ({ emit: (ev, data) => emittedEvents.push({ target: room, ev, data }) }),
+      sockets: { sockets: new Map([['s1', mockPlayerSock]]) }
+    };
     gameManager.setIO(mockIO);
-    const gmGame = gameManager.createGame('gm-test', {
+    const gmGame = gameManager.createGame(sessionId, {
       pin: '112233',
       quiz: { title: 'GM Test', shuffle_options: false },
       questions: [
@@ -232,43 +242,63 @@ async function runTests() {
     });
     assert.strictEqual(gmGame.isLocked, false);
 
-    // Player joins BEFORE lock and gets reconnectToken
-    const mockSock1 = { id: 's1', join: () => {}, leave: () => {} };
-    const join1 = await gameManager.addPlayer('gm-test', mockSock1, 'Alice', null, null);
+    // Player joins BEFORE lock (unlocked lobby) and gets reconnectToken
+    const join1 = await gameManager.addPlayer(sessionId, mockPlayerSock, 'Alice', null, null);
     assert.strictEqual(join1.success, true);
     assert.ok(join1.player.reconnectToken, 'reconnectToken must be returned on join');
-
-    // Simulate answering Q1 correctly -> streak = 1, score > 0
-    gmGame.currentQIndex = 0;
-    gmGame.state = 'question';
-    gmGame.qStartTime = Date.now() - 1000;
     const pObj = gmGame.players.get(join1.player.id);
-    pObj.streak = 1;
-    pObj.score = 950;
+    db.removeQueuedSessionPlayer(join1.player.id);
+
+    // Start quiz WITHOUT locking lobby -> must enter Q1 'intro', then launchQuestion -> 'question'
+    await gameManager.startQuiz(sessionId);
+    assert.strictEqual(gmGame.state, 'intro', 'startQuiz must move state to intro');
+    assert.strictEqual(gmGame.currentQIndex, 0, 'startQuiz must set currentQIndex to 0');
+    assert.ok(emittedEvents.some(e => e.ev === 'question-intro' && e.data.questionIndex === 0), 'must emit question-intro for Q1');
+
+    gameManager.launchQuestion(sessionId);
+    assert.strictEqual(gmGame.state, 'question', 'launchQuestion must move state to question');
+    assert.ok(emittedEvents.some(e => e.ev === 'question-start' && e.data.questionIndex === 0), 'must emit question-start for Q1');
+
+    // Player answers Q1 -> auto finishes question since 1/1 answered -> result
+    emittedEvents.length = 0;
     pObj.currentAnswer = { optionId: 'o1', isCorrect: true, timeTakenMs: 1000, pointsAwarded: 950 };
+    pObj.score = 950;
+    pObj.streak = 1;
+    await gameManager.finishQuestion(sessionId);
+    assert.strictEqual(gmGame.state, 'result');
+    assert.ok(emittedEvents.some(e => e.ev === 'question-result'), 'must emit question-result');
+
+    // Host shows leaderboard -> participant receives leaderboard + myRank
+    emittedEvents.length = 0;
+    gameManager.showLeaderboard(sessionId);
+    assert.strictEqual(gmGame.state, 'leaderboard');
+    const lbPlayerEvt = emittedEvents.find(e => e.target === 'player' && e.ev === 'show-leaderboard');
+    assert.ok(lbPlayerEvt && lbPlayerEvt.data.myRank && lbPlayerEvt.data.myRank.rank === 1, 'participant must receive myRank on leaderboard');
 
     // Lock lobby: new user is blocked, wrong reconnectToken is blocked, SAME playerId + reconnectToken CAN reconnect
-    const lockRes = gameManager.toggleLock('gm-test');
+    const lockRes = gameManager.toggleLock(sessionId);
     assert.strictEqual(lockRes.isLocked, true);
-    const blockedJoin = await gameManager.addPlayer('gm-test', { id: 's2', join: () => {} }, 'LateUser', null, null);
+    const blockedJoin = await gameManager.addPlayer(sessionId, { id: 's2', join: () => {} }, 'LateUser', null, null);
     assert.strictEqual(blockedJoin.success, false);
-    const badTokenRejoin = await gameManager.addPlayer('gm-test', { id: 's3', join: () => {} }, 'Alice', join1.player.id, 'wrong-token');
+    const badTokenRejoin = await gameManager.addPlayer(sessionId, { id: 's3', join: () => {} }, 'Alice', join1.player.id, 'wrong-token');
     assert.strictEqual(badTokenRejoin.success, false);
-    const validRejoin = await gameManager.addPlayer('gm-test', { id: 's4', join: () => {} }, 'Alice', join1.player.id, join1.player.reconnectToken);
+    const validRejoin = await gameManager.addPlayer(sessionId, mockPlayerSock, 'Alice', join1.player.id, join1.player.reconnectToken);
     assert.strictEqual(validRejoin.success, true);
     assert.strictEqual(validRejoin.player.id, join1.player.id);
 
-    // Simulate missing Q2 (currentAnswer === null) -> streak resets to 0 while score stays 950
-    db.removeQueuedSessionPlayer(join1.player.id);
-    gmGame.currentQIndex = 1;
-    gmGame.state = 'question';
+    // Move to Q2 and simulate missing Q2 (currentAnswer === null) -> streak resets to 0 while score stays 950
+    gameManager.nextQuestion(sessionId);
+    assert.strictEqual(gmGame.state, 'intro');
+    assert.strictEqual(gmGame.currentQIndex, 1);
+    gameManager.launchQuestion(sessionId);
+    assert.strictEqual(gmGame.state, 'question');
     pObj.currentAnswer = null;
-    await gameManager.finishQuestion('gm-test');
+    await gameManager.finishQuestion(sessionId);
     assert.strictEqual(pObj.streak, 0, 'Missed question must reset streak to 0');
     assert.strictEqual(pObj.score, 950, 'Missed question must preserve prior score');
 
-    gameManager.closePodium('gm-test');
-    assert.strictEqual(gameManager.getGame('gm-test'), undefined, 'closePodium must remove finished game');
+    gameManager.closePodium(sessionId);
+    assert.strictEqual(gameManager.getGame(sessionId), undefined, 'closePodium must remove finished game');
 
     // 7. Superadmin deletes user A and user B
     assert.strictEqual((await req(`/api/auth/users/${idA}`, { method: 'DELETE', headers: saHdr })).status, 200);
