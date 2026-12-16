@@ -322,6 +322,7 @@ class GameManager {
 
     // Host receives the full roster
     this.io.to(`session:${sessionId}:host`).emit('lobby-update', {
+      sessionId,
       playerCount: totalCount,
       players: playerList,
       state: game.state,
@@ -331,6 +332,7 @@ class GameManager {
 
     // Participants ONLY receive count to save massive bandwidth for 1000 users
     this.io.to(`session:${sessionId}:participants`).emit('lobby-update', {
+      sessionId,
       playerCount: totalCount,
       state: game.state,
       quizTitle: game.quiz.title,
@@ -375,6 +377,7 @@ class GameManager {
 
     // 1. Intro stage (3 seconds countdown: "Question X of Y")
     this.io.to(`session:${sessionId}`).emit('question-intro', {
+      sessionId,
       questionIndex: game.currentQIndex,
       totalQuestions: game.questions.length,
       questionText: currentQ.question_text,
@@ -415,6 +418,7 @@ class GameManager {
 
     // Broadcast question to everyone
     this.io.to(`session:${sessionId}`).emit('question-start', {
+      sessionId,
       questionIndex: game.currentQIndex,
       totalQuestions: game.questions.length,
       questionText: currentQ.question_text,
@@ -430,6 +434,7 @@ class GameManager {
       game.timeLeft -= 1;
 
       this.io.to(`session:${sessionId}`).emit('timer-tick', {
+        sessionId,
         timeLeft: game.timeLeft,
         answeredCount: this.getAnsweredCount(game)
       });
@@ -456,6 +461,7 @@ class GameManager {
       const answeredCount = this.getAnsweredCount(game);
       const totalPlayers = game.players.size;
       this.io.to(`session:${sessionId}:host`).emit('answer-count-update', {
+        sessionId,
         answeredCount,
         totalPlayers
       });
@@ -583,6 +589,7 @@ class GameManager {
     });
 
     const resultPayload = {
+      sessionId,
       questionIndex: game.currentQIndex,
       correctOptionIds,
       correctOptions: correctOptions.map(o => ({
@@ -657,6 +664,7 @@ class GameManager {
 
     // Host receives top 5 leaderboard
     this.io.to(`session:${sessionId}:host`).emit('show-leaderboard', {
+      sessionId,
       leaderboard: top5,
       isLastQuestion
     });
@@ -723,6 +731,7 @@ class GameManager {
     }
 
     this.io.to(`session:${sessionId}`).emit('game-paused', {
+      sessionId,
       pausedFromState: game.pausedFromState,
       currentQIndex: game.currentQIndex,
       totalQuestions: game.questions.length,
@@ -836,6 +845,7 @@ class GameManager {
     }));
 
     const podiumPayload = {
+      sessionId,
       podium,
       totalPlayers: game.players.size,
       quizTitle: game.quiz.title
@@ -877,7 +887,7 @@ class GameManager {
     }
     game.state = 'finished';
     if (this.io) {
-      this.io.to(`session:${sessionId}`).emit('game-ended');
+      this.io.to(`session:${sessionId}`).emit('game-ended', { sessionId });
     }
     this.games.delete(sessionId);
   }
@@ -916,6 +926,7 @@ class GameManager {
       const answeredCount = this.getAnsweredCount(game);
       const totalPlayers = game.players.size;
       this.io.to(`session:${sessionId}:host`).emit('answer-count-update', {
+        sessionId,
         answeredCount,
         totalPlayers
       });
@@ -947,7 +958,7 @@ class GameManager {
       game.state = 'finished';
       await db.flushSessionPlayers().catch(() => {});
       await db.flushAnswers().catch(() => {});
-      this.io.to(`session:${sessionId}`).emit('game-ended');
+      this.io.to(`session:${sessionId}`).emit('game-ended', { sessionId });
       this.games.delete(sessionId);
     }
   }

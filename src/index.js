@@ -114,12 +114,30 @@ app.use((err, req, res, next) => {
 });
 
 // Socket.io Real-time Handlers
+function leaveAllSessionRooms(socket) {
+  for (const room of socket.rooms) {
+    if (room.startsWith('session:')) {
+      socket.leave(room);
+    }
+  }
+  socket.isHost = false;
+  socket.hostSessionId = null;
+  socket.playerId = null;
+  socket.sessionId = null;
+}
+
 io.on('connection', (socket) => {
+  // 0. Cleanly leave active session rooms when switching views in the same browser tab
+  socket.on('leave-session', () => {
+    leaveAllSessionRooms(socket);
+  });
+
   // 1. Participant joins a game lobby
   socket.on('join-lobby', async (payload, callback) => {
     try {
       const { sessionId, pin, nickname, playerId, reconnectToken } = payload && typeof payload === 'object' ? payload : {};
       const targetId = sessionId || pin;
+      leaveAllSessionRooms(socket);
       const res = await gameManager.addPlayer(targetId, socket, nickname, playerId, reconnectToken);
       if (typeof callback === 'function') {
         callback(res);
@@ -160,7 +178,8 @@ io.on('connection', (socket) => {
       }
       socket.userId = decoded.userId;
 
-      // Host joins main session room and dedicated host-only room (for answer counters & host controls)
+      // Leave any prior session rooms before joining this host room
+      leaveAllSessionRooms(socket);
       if (game.hostCleanupTimer) {
         clearTimeout(game.hostCleanupTimer);
         game.hostCleanupTimer = null;
