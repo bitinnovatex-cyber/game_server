@@ -11,7 +11,6 @@ const gameManager = require('./gameManager');
 const authRoutes = require('./routes/auth');
 const quizRoutes = require('./routes/quizzes');
 const sessionRoutes = require('./routes/sessions');
-const emailRoutes = require('./routes/email');
 const { verifyAuthToken } = require('./middleware/auth');
 const { createRateLimiter } = require('./middleware/rateLimit');
 
@@ -90,7 +89,6 @@ app.get('/api/health', async (req, res) => {
 // Rate limiters tuned for free-plan stability
 const authLimiter = createRateLimiter({ windowMs: 60000, max: 30, message: 'Too many auth attempts. Please wait a minute.' });
 const aiLimiter = createRateLimiter({ windowMs: 60000, max: 12, message: 'AI rate limit reached. Please wait a minute.' });
-const emailLimiter = createRateLimiter({ windowMs: 60000, max: 20, message: 'Email rate limit reached. Please wait a minute.' });
 const pinLimiter = createRateLimiter({ windowMs: 60000, max: 200, message: 'Too many PIN checks. Please try again shortly.' });
 
 // API Routes
@@ -102,7 +100,6 @@ app.use('/api/sessions/lookup', pinLimiter);
 app.use('/api/auth', authRoutes);
 app.use('/api/quizzes', quizRoutes);
 app.use('/api/sessions', sessionRoutes);
-app.use('/api/email', emailLimiter, emailRoutes);
 
 // Global error handler (prevents malformed JSON or unexpected errors from leaking stack traces)
 app.use((err, req, res, next) => {

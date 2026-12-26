@@ -86,14 +86,7 @@ async function initDb(retries = 3) {
         updated_at TIMESTAMPTZ DEFAULT NOW()
       );
 
-      CREATE TABLE IF NOT EXISTS signup_otps (
-        email VARCHAR(255) PRIMARY KEY,
-        otp_hash TEXT NOT NULL,
-        attempts INT DEFAULT 0,
-        last_sent_at TIMESTAMPTZ DEFAULT NOW(),
-        expires_at TIMESTAMPTZ NOT NULL,
-        created_at TIMESTAMPTZ DEFAULT NOW()
-      );
+      DROP TABLE IF EXISTS signup_otps;
 
       CREATE TABLE IF NOT EXISTS quizzes (
         id UUID PRIMARY KEY DEFAULT gen_random_uuid(),

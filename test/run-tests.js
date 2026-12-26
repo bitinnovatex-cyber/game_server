@@ -1,9 +1,7 @@
 const assert = require('assert');
-const crypto = require('crypto');
 const { spawn } = require('child_process');
 const path = require('path');
 const db = require('../src/db');
-const { getJwtSecret } = require('../src/middleware/auth');
 const gameManager = require('../src/gameManager');
 
 const PORT = 5058;
@@ -58,7 +56,7 @@ async function runTests() {
     assert.strictEqual(health.status, 200);
     assert.strictEqual(health.body.status, 'ok');
 
-    for (const ep of ['/api/auth/me', '/api/auth/users', '/api/quizzes', '/api/sessions/active', '/api/sessions/history', '/api/email/status']) {
+    for (const ep of ['/api/auth/me', '/api/auth/users', '/api/quizzes', '/api/sessions/active', '/api/sessions/history']) {
       const r = await req(ep);
       assert.strictEqual(r.status, 401, `Expected 401 on unauth ${ep}, got ${r.status}`);
     }
@@ -84,54 +82,15 @@ async function runTests() {
     assert.strictEqual(createA.status, 201);
     const idA = createA.body.user.id;
 
-    // Signup B requires email OTP -> request OTP -> reject missing/wrong OTP -> verify valid OTP -> pending -> blocked login -> approve B
-    const signupWithoutOtp = await req('/api/auth/signup', {
+    // Signup B -> pending -> blocked login -> approve B
+    const signupB = await req('/api/auth/signup', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ email: emailB, password: 'Password123!' })
     });
-    assert.strictEqual(signupWithoutOtp.status, 400, 'Signup without OTP must be rejected');
-
-    const reqOtpB = await req('/api/auth/signup/request-otp', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email: emailB })
-    });
-    assert.strictEqual(reqOtpB.status, 200);
-    assert.strictEqual(reqOtpB.body.success, true);
-
-    const otpCooldown = await req('/api/auth/signup/request-otp', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email: emailB })
-    });
-    assert.strictEqual(otpCooldown.status, 429, 'Immediate OTP resend must hit cooldown');
-
-    const otpRowRes = await db.query('SELECT email, otp_hash FROM signup_otps WHERE email = $1', [emailB]);
-    assert.strictEqual(otpRowRes.rows.length, 1, 'OTP hash must be stored in signup_otps');
-
-    const wrongOtpRes = await req('/api/auth/signup', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email: emailB, password: 'Password123!', otp: '000000' })
-    });
-    assert.strictEqual(wrongOtpRes.status, 400, 'Wrong OTP must be rejected');
-
-    const knownOtp = '654321';
-    const knownHash = crypto.createHmac('sha256', getJwtSecret()).update(`${emailB}:${knownOtp}`).digest('hex');
-    await db.query('UPDATE signup_otps SET otp_hash = $1, attempts = 0 WHERE email = $2', [knownHash, emailB]);
-
-    const signupB = await req('/api/auth/signup', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email: emailB, password: 'Password123!', otp: knownOtp })
-    });
     assert.strictEqual(signupB.status, 201);
     assert.strictEqual(signupB.body.user.status, 'pending');
     const idB = signupB.body.user.id;
-
-    const otpConsumed = await db.query('SELECT email FROM signup_otps WHERE email = $1', [emailB]);
-    assert.strictEqual(otpConsumed.rows.length, 0, 'Consumed OTP must be deleted after signup');
 
     const pendingLoginB = await req('/api/auth/login', {
       method: 'POST',
@@ -163,18 +122,9 @@ async function runTests() {
     });
     assert.strictEqual(chPwd.status, 200);
 
-    // Standard user blocked from superadmin endpoints & email endpoints
+    // Standard user blocked from superadmin endpoints
     assert.strictEqual((await req('/api/auth/users', { headers: hdrA })).status, 403);
     assert.strictEqual((await req('/api/sessions/active', { headers: hdrA })).status, 403);
-    assert.strictEqual((await req('/api/email/status', { headers: hdrA })).status, 403);
-    assert.strictEqual(
-      (await req('/api/email/send', {
-        method: 'POST',
-        headers: hdrA,
-        body: JSON.stringify({ recipients: emailB, subject: 'Test', message: 'Test' })
-      })).status,
-      403
-    );
 
     // 4. Quiz creation (multi-correct + shuffle_options + cover_image) + Duplicate + IDOR check
     const quizCreate = await req('/api/quizzes', {
@@ -367,7 +317,6 @@ async function runTests() {
     for (const qId of createdQuizIds) {
       await db.query('DELETE FROM quizzes WHERE id = $1', [qId]).catch(() => {});
     }
-    await db.query('DELETE FROM signup_otps WHERE email IN ($1, $2)', [emailA, emailB]).catch(() => {});
     await db.query('DELETE FROM users WHERE email IN ($1, $2)', [emailA, emailB]).catch(() => {});
     await db.pool.end().catch(() => {});
     if (child) child.kill('SIGTERM');
