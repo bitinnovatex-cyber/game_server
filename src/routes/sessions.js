@@ -387,8 +387,6 @@ router.post('/:id/resume', requireAuth, async (req, res) => {
       players: playersRes.rows
     });
 
-    await db.query(`UPDATE game_sessions SET status = 'active' WHERE id = $1`, [id]);
-
     res.json({
       success: true,
       session: { id: sess.id, pin: sess.pin, title: sess.quiz_title }

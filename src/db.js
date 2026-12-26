@@ -86,6 +86,15 @@ async function initDb(retries = 3) {
         updated_at TIMESTAMPTZ DEFAULT NOW()
       );
 
+      CREATE TABLE IF NOT EXISTS signup_otps (
+        email VARCHAR(255) PRIMARY KEY,
+        otp_hash TEXT NOT NULL,
+        attempts INT DEFAULT 0,
+        last_sent_at TIMESTAMPTZ DEFAULT NOW(),
+        expires_at TIMESTAMPTZ NOT NULL,
+        created_at TIMESTAMPTZ DEFAULT NOW()
+      );
+
       CREATE TABLE IF NOT EXISTS quizzes (
         id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
         user_id UUID REFERENCES users(id) ON DELETE SET NULL,
@@ -240,6 +249,7 @@ function flushSessionPlayers() {
 
 const answerBuffer = [];
 let answerFlushTimer = null;
+let answerFlushPromise = Promise.resolve();
 
 function queueAnswer(answer) {
   answerBuffer.push(answer);
@@ -254,50 +264,54 @@ function queueAnswer(answer) {
   }
 }
 
-async function flushAnswers() {
+function flushAnswers() {
   if (answerFlushTimer) {
     clearTimeout(answerFlushTimer);
     answerFlushTimer = null;
   }
-  // Ensure queued players exist in session_players before inserting player_answers (FK safety)
-  await flushSessionPlayers().catch(() => {});
 
-  if (answerBuffer.length === 0) return;
+  answerFlushPromise = answerFlushPromise
+    .then(async () => {
+      // Ensure queued players exist in session_players before inserting player_answers (FK safety)
+      await flushSessionPlayers().catch(() => {});
 
-  const batch = answerBuffer.splice(0, 100);
-  const valueClauses = [];
-  const params = [];
-  let paramIdx = 1;
+      while (answerBuffer.length > 0) {
+        const batch = answerBuffer.splice(0, 100);
+        const valueClauses = [];
+        const params = [];
+        let paramIdx = 1;
 
-  for (const item of batch) {
-    valueClauses.push(`($${paramIdx}, $${paramIdx + 1}, $${paramIdx + 2}, $${paramIdx + 3}, $${paramIdx + 4}, $${paramIdx + 5}, $${paramIdx + 6})`);
-    params.push(
-      item.sessionId,
-      item.playerId,
-      item.questionId,
-      item.optionId || null,
-      item.isCorrect,
-      item.timeTakenMs || 0,
-      item.pointsAwarded || 0
-    );
-    paramIdx += 7;
-  }
+        for (const item of batch) {
+          valueClauses.push(`($${paramIdx}, $${paramIdx + 1}, $${paramIdx + 2}, $${paramIdx + 3}, $${paramIdx + 4}, $${paramIdx + 5}, $${paramIdx + 6})`);
+          params.push(
+            item.sessionId,
+            item.playerId,
+            item.questionId,
+            item.optionId || null,
+            item.isCorrect,
+            item.timeTakenMs || 0,
+            item.pointsAwarded || 0
+          );
+          paramIdx += 7;
+        }
 
-  const queryText = `
-    INSERT INTO player_answers (session_id, player_id, question_id, option_id, is_correct, time_taken_ms, points_awarded)
-    VALUES ${valueClauses.join(', ')}
-  `;
+        const queryText = `
+          INSERT INTO player_answers (session_id, player_id, question_id, option_id, is_correct, time_taken_ms, points_awarded)
+          VALUES ${valueClauses.join(', ')}
+        `;
 
-  try {
-    await safeQuery(queryText, params);
-  } catch (err) {
-    console.error('[DB] Batch answer insert error:', err.message);
-  }
+        try {
+          await safeQuery(queryText, params);
+        } catch (err) {
+          console.error('[DB] Batch answer insert error:', err.message);
+        }
+      }
+    })
+    .catch((err) => {
+      console.error('[DB] Answer flush chain error:', err.message);
+    });
 
-  // If more remain in queue, flush next chunk
-  if (answerBuffer.length > 0) {
-    setImmediate(flushAnswers);
-  }
+  return answerFlushPromise;
 }
 
 // Bulk update scores and ranks for up to 1000 players in a single SQL operation

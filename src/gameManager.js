@@ -86,7 +86,7 @@ class GameManager {
     const game = this.games.get(sessionId);
     if (!game) return { success: false, error: 'Game not found' };
     game.isLocked = !game.isLocked;
-    this.io.to(`session:${sessionId}:host`).emit('lobby-lock-update', { isLocked: game.isLocked });
+    this.io.to(`session:${sessionId}:host`).emit('lobby-lock-update', { sessionId, isLocked: game.isLocked });
     return { success: true, isLocked: game.isLocked };
   }
 
@@ -191,6 +191,7 @@ class GameManager {
       answered: player.currentAnswer !== null,
       resultData: playerResult,
       leaderboardData: game.state === 'leaderboard' ? game.lastLeaderboardData : null,
+      isLastQuestion: game.currentQIndex >= game.questions.length - 1,
       myRank: {
         id: player.id,
         nickname: player.nickname,
@@ -352,7 +353,7 @@ class GameManager {
 
   nextQuestion(sessionId) {
     const game = this.games.get(sessionId);
-    if (!game) return;
+    if (!game || game.state === 'podium' || game.state === 'finished' || game.state === 'intro') return;
 
     this.clearGameTimer(sessionId);
     game.currentQIndex += 1;
@@ -636,7 +637,7 @@ class GameManager {
 
   showLeaderboard(sessionId) {
     const game = this.games.get(sessionId);
-    if (!game) return;
+    if (!game || !['result', 'leaderboard', 'paused'].includes(game.state)) return;
 
     game.state = 'leaderboard';
 
@@ -755,6 +756,10 @@ class GameManager {
         color_index: o.color_index !== undefined ? o.color_index : idx
       }));
 
+      const answeredPlayerIds = Array.from(game.players.values())
+        .filter(p => p.currentAnswer !== null)
+        .map(p => p.id);
+
       this.io.to(`session:${sessionId}`).emit('question-start', {
         sessionId,
         questionIndex: game.currentQIndex,
@@ -764,7 +769,8 @@ class GameManager {
         qStartTime: Date.now(),
         type: currentQ.type,
         mediaUrl: currentQ.media_url,
-        options: sanitizedOptions
+        options: sanitizedOptions,
+        answeredPlayerIds
       });
 
       game.timer = setInterval(() => {
@@ -840,9 +846,18 @@ class GameManager {
       place: idx + 1
     }));
 
+    const finalLeaderboard = sorted.slice(0, 100).map((p) => ({
+      id: p.id,
+      nickname: p.nickname,
+      score: p.score,
+      streak: p.streak,
+      rank: p.rank
+    }));
+
     const podiumPayload = {
       sessionId,
       podium,
+      leaderboard: finalLeaderboard,
       totalPlayers: game.players.size,
       quizTitle: game.quiz.title
     };
@@ -908,8 +923,9 @@ class GameManager {
     // 2. Remove player from in-memory game state
     game.players.delete(playerId);
 
-    // 3. Remove from join queue if not yet flushed, and delete player from DB
+    // 3. Remove from join queue if not yet flushed, flush any in-flight join, and delete player from DB
     db.removeQueuedSessionPlayer(playerId);
+    await db.flushSessionPlayers().catch(() => {});
     db.query(`DELETE FROM session_players WHERE id = $1`, [playerId]).catch(e => {
       console.error('Error deleting kicked player from db:', e.message);
     });

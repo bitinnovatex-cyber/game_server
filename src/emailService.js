@@ -16,6 +16,7 @@ function getCredentials() {
 }
 
 function getTransportMode() {
+  if (process.env.NODE_ENV === 'test') return 'test';
   const { user, pass, webhookUrl, brevoApiKey, resendApiKey } = getCredentials();
   if (webhookUrl && webhookUrl.startsWith('http')) return 'webhook';
   if (brevoApiKey && user && EMAIL_REGEX.test(user)) return 'brevo';
@@ -157,6 +158,10 @@ async function verifyConnection() {
 async function sendMail({ to, bcc, subject, text, html, replyTo }) {
   const mode = getTransportMode();
   const { user, webhookUrl, webhookSecret, brevoApiKey, resendApiKey } = getCredentials();
+
+  if (mode === 'test') {
+    return { messageId: `test-${Date.now()}`, to, subject };
+  }
 
   if (mode === 'webhook') {
     const res = await fetch(webhookUrl, {
@@ -331,44 +336,80 @@ async function sendAdminEmail({ recipients, subject, message, quizPin, joinUrl, 
   };
 }
 
-async function sendSignupEmails(applicantEmail) {
-  if (!isConfigured()) return;
-  const { user: adminSender } = getCredentials();
+async function sendSignupOtpEmail(applicantEmail, otp) {
+  if (!isConfigured()) {
+    throw new Error('Email service is not configured on the server.');
+  }
 
-  // Notify applicant
-  const applicantHtml = buildBrandedHtml({
-    title: 'Admin Request Received',
+  const otpHtml = buildBrandedHtml({
+    title: 'Verify Your Email Address',
     bodyHtml: `
-      <p style="margin: 0 0 12px;">Your admin access request for <strong>${escapeHtml(applicantEmail)}</strong> has been submitted.</p>
-      <p style="margin: 0;">The Super Admin will review your request shortly. You will receive another email once your account is approved.</p>
+      <p style="margin: 0 0 12px;">Use the verification code below to verify your email (<strong>${escapeHtml(applicantEmail)}</strong>) and request account access on <strong>PS SkillSift</strong>:</p>
+      <div style="margin: 18px 0; padding: 18px; background: rgba(255,255,255,0.08); border: 1px solid rgba(255,218,107,0.45); border-radius: 12px; text-align: center;">
+        <div style="font-size: 12px; letter-spacing: 1.5px; color: #d0c7e2; margin-bottom: 6px;">VERIFICATION OTP</div>
+        <div style="font-size: 34px; font-weight: 900; letter-spacing: 8px; color: #ffda6b;">${escapeHtml(otp)}</div>
+      </div>
+      <p style="margin: 0 0 8px; font-size: 14px; color: #d0c7e2;">This OTP expires in <strong>10 minutes</strong>.</p>
+      <p style="margin: 0; font-size: 13px; color: #b8aed0;">If you did not request this code, you can safely ignore this email.</p>
+    `
+  });
+
+  return sendMail({
+    to: applicantEmail,
+    subject: 'PS SkillSift — Email Verification OTP',
+    text: `Your PS SkillSift verification OTP is: ${otp}\n\nThis code expires in 10 minutes.`,
+    html: otpHtml
+  });
+}
+
+async function sendAdminAccessRequestEmail(applicantEmail) {
+  if (!isConfigured()) return;
+  const { user: senderEmail } = getCredentials();
+  const adminRecipient = (process.env.ADMIN_NOTIFY_EMAIL || process.env.ADMIN_EMAIL || senderEmail || '').trim();
+  const clientUrl = (process.env.CLIENT_URL || 'https://game-client-eight.vercel.app').replace(/\/+$/, '');
+
+  // Notify applicant that their verified request is pending admin approval
+  const applicantHtml = buildBrandedHtml({
+    title: 'Access Request Submitted',
+    bodyHtml: `
+      <p style="margin: 0 0 12px;">Your email <strong>${escapeHtml(applicantEmail)}</strong> has been verified and your account access request has been submitted.</p>
+      <p style="margin: 0;">The Admin has been notified and will review your request shortly. You will be able to sign in once your account is approved.</p>
     `
   });
 
   await sendMail({
     to: applicantEmail,
-    subject: 'PS SkillSift — Admin Access Request Received',
-    text: `Your admin access request for ${applicantEmail} has been received and is pending Super Admin approval.`,
+    subject: 'PS SkillSift — Access Request Submitted',
+    text: `Your email (${applicantEmail}) is verified and your PS SkillSift account access request is pending Admin approval.`,
     html: applicantHtml
-  }).catch(err => console.warn('[Email] Signup confirmation failed:', err.message));
+  }).catch(err => console.warn('[Email] Applicant access request confirmation failed:', err.message));
 
-  // Notify Super Admin email if different from applicant
-  if (adminSender.toLowerCase() !== applicantEmail.toLowerCase()) {
+  // Notify Admin that someone requested account access
+  if (adminRecipient && EMAIL_REGEX.test(adminRecipient)) {
     const adminHtml = buildBrandedHtml({
-      title: 'New Admin Access Request',
+      title: 'New Account Access Request',
       bodyHtml: `
-        <p style="margin: 0 0 12px;">A new admin account has requested access:</p>
-        <p style="margin: 0 0 16px; font-weight: 800; color: #ffda6b;">${escapeHtml(applicantEmail)}</p>
-        <p style="margin: 0;">Log in to the Super Admin Dashboard to approve or reject this request.</p>
+        <p style="margin: 0 0 12px;">Someone has verified their email via OTP and requested account access on <strong>PS SkillSift</strong>:</p>
+        <div style="margin: 14px 0 18px; padding: 14px 16px; background: rgba(255,255,255,0.08); border-radius: 10px; border: 1px solid rgba(255,218,107,0.35);">
+          <div style="font-size: 12px; color: #d0c7e2; text-transform: uppercase;">Applicant Email</div>
+          <div style="font-size: 18px; font-weight: 800; color: #ffda6b; margin-top: 4px;">${escapeHtml(applicantEmail)}</div>
+        </div>
+        <p style="margin: 0 0 16px;">Log in to the Admin Dashboard to approve or reject this access request.</p>
+        <a href="${escapeHtml(clientUrl)}/#/login" style="display: inline-block; background: #26890c; color: #ffffff; padding: 10px 20px; border-radius: 8px; text-decoration: none; font-weight: 700;">Review in Admin Dashboard</a>
       `
     });
 
     await sendMail({
-      to: adminSender,
-      subject: `PS SkillSift — New Admin Request: ${applicantEmail}`,
-      text: `New admin signup pending approval: ${applicantEmail}`,
+      to: adminRecipient,
+      subject: `PS SkillSift — New Access Request: ${applicantEmail}`,
+      text: `${applicantEmail} verified their email and requested account access on PS SkillSift.\n\nReview in Admin Dashboard: ${clientUrl}/#/login`,
       html: adminHtml
-    }).catch(err => console.warn('[Email] Super admin signup notice failed:', err.message));
+    }).catch(err => console.warn('[Email] Admin access request notification failed:', err.message));
   }
+}
+
+async function sendSignupEmails(applicantEmail) {
+  return sendAdminAccessRequestEmail(applicantEmail);
 }
 
 async function sendAccountStatusEmail(userEmail, status) {
@@ -470,6 +511,8 @@ module.exports = {
   verifyConnection,
   sendMail,
   sendAdminEmail,
+  sendSignupOtpEmail,
+  sendAdminAccessRequestEmail,
   sendSignupEmails,
   sendAccountStatusEmail,
   sendSessionReportEmail,

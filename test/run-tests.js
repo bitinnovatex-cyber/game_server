@@ -1,7 +1,9 @@
 const assert = require('assert');
+const crypto = require('crypto');
 const { spawn } = require('child_process');
 const path = require('path');
 const db = require('../src/db');
+const { getJwtSecret } = require('../src/middleware/auth');
 const gameManager = require('../src/gameManager');
 
 const PORT = 5058;
@@ -17,7 +19,7 @@ function startServerProcess() {
   return new Promise((resolve, reject) => {
     const child = spawn('node', ['src/index.js'], {
       cwd: path.join(__dirname, '..'),
-      env: { ...process.env, SERVER_PORT: String(PORT), PORT: String(PORT) },
+      env: { ...process.env, NODE_ENV: 'test', SERVER_PORT: String(PORT), PORT: String(PORT) },
       stdio: ['ignore', 'pipe', 'pipe']
     });
 
@@ -82,14 +84,54 @@ async function runTests() {
     assert.strictEqual(createA.status, 201);
     const idA = createA.body.user.id;
 
-    // Signup B -> pending -> blocked login -> approve B
-    const signupB = await req('/api/auth/signup', {
+    // Signup B requires email OTP -> request OTP -> reject missing/wrong OTP -> verify valid OTP -> pending -> blocked login -> approve B
+    const signupWithoutOtp = await req('/api/auth/signup', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ email: emailB, password: 'Password123!' })
     });
+    assert.strictEqual(signupWithoutOtp.status, 400, 'Signup without OTP must be rejected');
+
+    const reqOtpB = await req('/api/auth/signup/request-otp', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: emailB })
+    });
+    assert.strictEqual(reqOtpB.status, 200);
+    assert.strictEqual(reqOtpB.body.success, true);
+
+    const otpCooldown = await req('/api/auth/signup/request-otp', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: emailB })
+    });
+    assert.strictEqual(otpCooldown.status, 429, 'Immediate OTP resend must hit cooldown');
+
+    const otpRowRes = await db.query('SELECT email, otp_hash FROM signup_otps WHERE email = $1', [emailB]);
+    assert.strictEqual(otpRowRes.rows.length, 1, 'OTP hash must be stored in signup_otps');
+
+    const wrongOtpRes = await req('/api/auth/signup', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: emailB, password: 'Password123!', otp: '000000' })
+    });
+    assert.strictEqual(wrongOtpRes.status, 400, 'Wrong OTP must be rejected');
+
+    const knownOtp = '654321';
+    const knownHash = crypto.createHmac('sha256', getJwtSecret()).update(`${emailB}:${knownOtp}`).digest('hex');
+    await db.query('UPDATE signup_otps SET otp_hash = $1, attempts = 0 WHERE email = $2', [knownHash, emailB]);
+
+    const signupB = await req('/api/auth/signup', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: emailB, password: 'Password123!', otp: knownOtp })
+    });
     assert.strictEqual(signupB.status, 201);
+    assert.strictEqual(signupB.body.user.status, 'pending');
     const idB = signupB.body.user.id;
+
+    const otpConsumed = await db.query('SELECT email FROM signup_otps WHERE email = $1', [emailB]);
+    assert.strictEqual(otpConsumed.rows.length, 0, 'Consumed OTP must be deleted after signup');
 
     const pendingLoginB = await req('/api/auth/login', {
       method: 'POST',
@@ -276,8 +318,10 @@ async function runTests() {
     assert.ok(lbPlayerEvt && lbPlayerEvt.data.myRank && lbPlayerEvt.data.myRank.rank === 1, 'participant must receive myRank on leaderboard');
 
     // Lock lobby: new user is blocked, wrong reconnectToken is blocked, SAME playerId + reconnectToken CAN reconnect
+    emittedEvents.length = 0;
     const lockRes = gameManager.toggleLock(sessionId);
     assert.strictEqual(lockRes.isLocked, true);
+    assert.ok(emittedEvents.some(e => e.ev === 'lobby-lock-update' && e.data.sessionId === sessionId), 'toggleLock must include sessionId');
     const blockedJoin = await gameManager.addPlayer(sessionId, { id: 's2', join: () => {} }, 'LateUser', null, null);
     assert.strictEqual(blockedJoin.success, false);
     const badTokenRejoin = await gameManager.addPlayer(sessionId, { id: 's3', join: () => {} }, 'Alice', join1.player.id, 'wrong-token');
@@ -285,10 +329,14 @@ async function runTests() {
     const validRejoin = await gameManager.addPlayer(sessionId, mockPlayerSock, 'Alice', join1.player.id, join1.player.reconnectToken);
     assert.strictEqual(validRejoin.success, true);
     assert.strictEqual(validRejoin.player.id, join1.player.id);
+    assert.strictEqual(validRejoin.isLastQuestion, false);
 
     // Move to Q2 and simulate missing Q2 (currentAnswer === null) -> streak resets to 0 while score stays 950
     gameManager.nextQuestion(sessionId);
     assert.strictEqual(gmGame.state, 'intro');
+    assert.strictEqual(gmGame.currentQIndex, 1);
+    // Double nextQuestion during intro must be ignored
+    gameManager.nextQuestion(sessionId);
     assert.strictEqual(gmGame.currentQIndex, 1);
     gameManager.launchQuestion(sessionId);
     assert.strictEqual(gmGame.state, 'question');
@@ -296,6 +344,15 @@ async function runTests() {
     await gameManager.finishQuestion(sessionId);
     assert.strictEqual(pObj.streak, 0, 'Missed question must reset streak to 0');
     assert.strictEqual(pObj.score, 950, 'Missed question must preserve prior score');
+
+    // Final leaderboard + podium includes full leaderboard array
+    emittedEvents.length = 0;
+    gameManager.showLeaderboard(sessionId);
+    assert.strictEqual(gmGame.state, 'leaderboard');
+    await gameManager.showPodium(sessionId);
+    assert.strictEqual(gmGame.state, 'podium');
+    const podiumEvt = emittedEvents.find(e => e.ev === 'game-podium');
+    assert.ok(podiumEvt && Array.isArray(podiumEvt.data.leaderboard) && podiumEvt.data.leaderboard.length === 1, 'game-podium must include full final leaderboard');
 
     gameManager.closePodium(sessionId);
     assert.strictEqual(gameManager.getGame(sessionId), undefined, 'closePodium must remove finished game');
@@ -310,6 +367,7 @@ async function runTests() {
     for (const qId of createdQuizIds) {
       await db.query('DELETE FROM quizzes WHERE id = $1', [qId]).catch(() => {});
     }
+    await db.query('DELETE FROM signup_otps WHERE email IN ($1, $2)', [emailA, emailB]).catch(() => {});
     await db.query('DELETE FROM users WHERE email IN ($1, $2)', [emailA, emailB]).catch(() => {});
     await db.pool.end().catch(() => {});
     if (child) child.kill('SIGTERM');
