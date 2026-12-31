@@ -97,7 +97,7 @@ router.post('/login', async (req, res) => {
 
     // B. Check Users from DB
     const uRes = await db.query(
-      'SELECT id, email, password_hash, role, status FROM users WHERE email = $1',
+      'SELECT id, email, password_hash, role, status, COALESCE(token_version, 1) AS token_version FROM users WHERE email = $1',
       [loginIdentifier]
     );
 
@@ -127,9 +127,9 @@ router.post('/login', async (req, res) => {
       });
     }
 
-    // Sign JWT token for approved user
+    // Sign JWT token for approved user (includes token_version claim for revocation on password changes)
     const token = jwt.sign(
-      { userId: user.id, email: user.email, role: user.role || 'admin', status: user.status },
+      { userId: user.id, email: user.email, role: user.role || 'admin', status: user.status, tv: Number(user.token_version || 1) },
       getJwtSecret(),
       { expiresIn: '7d' }
     );
@@ -290,8 +290,18 @@ router.put('/change-password', requireAuth, async (req, res) => {
     }
 
     const nextHash = await bcrypt.hash(newPassword, 10);
-    await db.query('UPDATE users SET password_hash = $1, updated_at = NOW() WHERE id = $2', [nextHash, req.user.userId]);
-    res.json({ success: true, message: 'Password updated successfully' });
+    const updRes = await db.query(
+      'UPDATE users SET password_hash = $1, token_version = COALESCE(token_version, 1) + 1, updated_at = NOW() WHERE id = $2 RETURNING id, email, role, status, token_version',
+      [nextHash, req.user.userId]
+    );
+    invalidateUserStatusCache(req.user.userId);
+    const updatedUser = updRes.rows[0];
+    const freshToken = jwt.sign(
+      { userId: updatedUser.id, email: updatedUser.email, role: updatedUser.role || 'admin', status: updatedUser.status, tv: Number(updatedUser.token_version || 1) },
+      getJwtSecret(),
+      { expiresIn: '7d' }
+    );
+    res.json({ success: true, message: 'Password updated successfully', token: freshToken });
   } catch (err) {
     console.error('Change password error:', err);
     res.status(500).json({ error: 'Failed to update password' });
@@ -357,12 +367,13 @@ router.put('/users/:id/password', requireAuth, requireSuperAdmin, async (req, re
 
     const nextHash = await bcrypt.hash(newPassword, 10);
     const result = await db.query(
-      'UPDATE users SET password_hash = $1, updated_at = NOW() WHERE id = $2 RETURNING id, email',
+      'UPDATE users SET password_hash = $1, token_version = COALESCE(token_version, 1) + 1, updated_at = NOW() WHERE id = $2 RETURNING id, email',
       [nextHash, id]
     );
     if (result.rows.length === 0) {
       return res.status(404).json({ error: 'User not found' });
     }
+    invalidateUserStatusCache(id);
 
     res.json({ success: true, message: `Password updated for ${result.rows[0].email}` });
   } catch (err) {

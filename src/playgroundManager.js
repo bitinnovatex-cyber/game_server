@@ -310,7 +310,7 @@ class PlaygroundManager {
     const room = this.rooms.get(sessionId);
     if (!room) return { success: false, error: 'Playground session not found or inactive.' };
 
-    const cleanNick = (typeof nickname === 'string' ? nickname : 'Player').trim().slice(0, 28) || 'Player';
+    const cleanNick = (typeof nickname === 'string' ? nickname : 'Player').replace(/[\u0000-\u001F\u007F]/g, '').trim().slice(0, 28) || 'Player';
     const cleanAvatar = (typeof avatar === 'string' && avatar.trim()) ? avatar.trim().slice(0, 12) : '🎯';
 
     let player = null;
@@ -322,6 +322,9 @@ class PlaygroundManager {
     }
 
     if (!player) {
+      if (room.players.size >= 500) {
+        return { success: false, error: 'This Playground arena is currently full (500 players max).' };
+      }
       if (room.state !== 'lobby' && !room.settings.allowLateJoin) {
         return { success: false, error: 'Late joins are disabled for this game.' };
       }
@@ -354,6 +357,7 @@ class PlaygroundManager {
         energy: 0,
         surgeCharges: 0,
         frozenUntil: 0,
+        lastAnswerAt: 0,
         lastReactionAt: 0
       };
       room.players.set(id, player);
@@ -599,6 +603,12 @@ class PlaygroundManager {
       const waitSec = Math.ceil((player.frozenUntil - Date.now()) / 1000);
       return { success: false, error: `You are frozen for ${waitSec}s!` };
     }
+
+    const nowMs = Date.now();
+    if (nowMs - (player.lastAnswerAt || 0) < 600) {
+      return { success: false, error: 'Submitting too fast. Please wait a moment.' };
+    }
+    player.lastAnswerAt = nowMs;
 
     const idx = player.questionCursor % room.questions.length;
     const q = room.questions[idx];

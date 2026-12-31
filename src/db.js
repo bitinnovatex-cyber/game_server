@@ -88,6 +88,7 @@ async function initDb(retries = 3) {
       );
 
       ALTER TABLE users ADD COLUMN IF NOT EXISTS admin_nickname VARCHAR(100);
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS token_version INT DEFAULT 1;
 
       UPDATE users
       SET admin_nickname = CASE LOWER(email)
@@ -198,6 +199,14 @@ async function initDb(retries = 3) {
       CREATE INDEX IF NOT EXISTS idx_player_answers_session ON player_answers(session_id);
       CREATE INDEX IF NOT EXISTS idx_player_answers_player ON player_answers(player_id);
     `);
+
+    // Best-effort unique constraint preventing duplicate self-paced race inserts
+    await client.query(`
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_unique_session_player_question
+      ON player_answers(session_id, player_id, question_id);
+    `).catch((idxErr) => {
+      console.warn('[DB] Unique player_answers index skipped:', idxErr.message);
+    });
 
     console.log('[DB] Database schema and tables verified successfully!');
   } catch (err) {

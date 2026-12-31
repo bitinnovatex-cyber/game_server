@@ -253,7 +253,7 @@ class GameManager {
       return { success: false, error: 'Quiz session not found or inactive' };
     }
 
-    const cleanName = (typeof nickname === 'string' ? nickname : 'Player').trim().slice(0, 30) || 'Player';
+    const cleanName = (typeof nickname === 'string' ? nickname : 'Player').replace(/[\u0000-\u001F\u007F]/g, '').trim().slice(0, 30) || 'Player';
     const cleanAvatar = (typeof avatar === 'string' && avatar.trim()) ? avatar.trim().slice(0, 12) : '🎯';
 
     // 1. Re-attach existing player ONLY if their cryptographic reconnectToken matches
@@ -282,6 +282,9 @@ class GameManager {
       }
       if (!player && game.isLocked) {
         return { success: false, error: 'This quiz lobby has been locked by the host.' };
+      }
+      if (!player && game.players.size >= 1000) {
+        return { success: false, error: 'This quiz lobby is currently full (1000 players max).' };
       }
     }
 

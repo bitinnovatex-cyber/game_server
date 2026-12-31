@@ -11,7 +11,7 @@ const BASE_URL = `http://127.0.0.1:${PORT}`;
 async function req(endpoint, options = {}) {
   const res = await fetch(`${BASE_URL}${endpoint}`, options);
   const body = await res.json().catch(() => ({}));
-  return { status: res.status, body };
+  return { status: res.status, body, headers: res.headers };
 }
 
 function startServerProcess() {
@@ -52,10 +52,14 @@ async function runTests() {
   try {
     child = await startServerProcess();
 
-    // 1. Health & Unauthenticated checks
+    // 1. Health & Unauthenticated checks + Security Headers
     const health = await req('/api/health?db=1');
     assert.strictEqual(health.status, 200);
     assert.strictEqual(health.body.status, 'ok');
+    assert.strictEqual(health.headers.get('x-content-type-options'), 'nosniff');
+    assert.strictEqual(health.headers.get('x-frame-options'), 'DENY');
+    assert.strictEqual(health.headers.get('referrer-policy'), 'no-referrer');
+    assert.ok(health.headers.get('permissions-policy'));
 
     for (const ep of ['/api/auth/me', '/api/auth/users', '/api/quizzes', '/api/sessions/active', '/api/sessions/history']) {
       const r = await req(ep);
@@ -142,6 +146,12 @@ async function runTests() {
       body: JSON.stringify({ currentPassword: 'Password123!', newPassword: 'NewPassword456!' })
     });
     assert.strictEqual(chPwd.status, 200);
+    assert.ok(chPwd.body.token, 'change-password must return a refreshed token for current session');
+    // Old token must be instantly revoked (401)
+    assert.strictEqual((await req('/api/auth/me', { headers: hdrA })).status, 401);
+    const oldHdrA = hdrA;
+    hdrA.Authorization = `Bearer ${chPwd.body.token}`;
+    assert.strictEqual((await req('/api/auth/me', { headers: hdrA })).status, 200);
 
     // Standard user blocked from superadmin endpoints
     assert.strictEqual((await req('/api/auth/users', { headers: hdrA })).status, 403);
@@ -364,18 +374,21 @@ async function runTests() {
     });
     assert.strictEqual(dupAns.status, 409);
 
-    const ansPoll = await req(`/api/sessions/${spSessId}/self-paced/answer`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        playerId: spPlayer.id,
-        reconnectToken: spPlayer.reconnectToken,
-        questionId: qPoll.id,
-        optionId: qPoll.options[0].id,
-        timeTakenMs: 1000
+    const [race1, race2] = await Promise.all([
+      req(`/api/sessions/${spSessId}/self-paced/answer`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ playerId: spPlayer.id, reconnectToken: spPlayer.reconnectToken, questionId: qPoll.id, optionId: qPoll.options[0].id, timeTakenMs: 1000 })
+      }),
+      req(`/api/sessions/${spSessId}/self-paced/answer`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ playerId: spPlayer.id, reconnectToken: spPlayer.reconnectToken, questionId: qPoll.id, optionId: qPoll.options[0].id, timeTakenMs: 1000 })
       })
-    });
-    assert.strictEqual(ansPoll.status, 200);
+    ]);
+    const raceStatuses = [race1.status, race2.status].sort();
+    assert.deepStrictEqual(raceStatuses, [200, 409], 'Parallel duplicate answers must produce exactly one 200 and one 409');
+    const ansPoll = race1.status === 200 ? race1 : race2;
     assert.strictEqual(ansPoll.body.isPoll, true);
 
     const spLb = await req(`/api/sessions/${spSessId}/self-paced/leaderboard?playerId=${spPlayer.id}`);
@@ -596,6 +609,8 @@ async function runTests() {
     const towAns = playgroundManager.playerAnswer('pg-tow', tp1.player.id, { optionId: 'po1' });
     assert.strictEqual(towAns.isCorrect, true);
     assert.ok(tow.ropePosition < 0, 'Team 0 right answer must pull rope left');
+    const spamAns = playgroundManager.playerAnswer('pg-tow', tp1.player.id, { optionId: 'po1' });
+    assert.strictEqual(spamAns.success, false, 'Rapid-fire Playground answers must be rate-limited');
     playgroundManager.clearRoomTimer('pg-tow');
 
     // Vault Busters
@@ -675,6 +690,32 @@ async function runTests() {
     assert.ok(normPoll && normPoll.points === 0 && normPoll.options.every(o => !o.is_correct));
     assert.strictEqual((await req('/api/quizzes/generate-ai', { method: 'POST', headers: saHdr, body: JSON.stringify({ topic: 'Math' }) })).status, 403);
     assert.strictEqual((await req('/api/quizzes/ai-enhance', { method: 'POST', headers: saHdr, body: JSON.stringify({ mode: 'explanation' }) })).status, 403);
+
+    // 6d. URL scheme sanitization, score/timer bounds clamping & JWT revocation on password reset
+    const secQuiz = await req('/api/quizzes', {
+      method: 'POST',
+      headers: hdrA,
+      body: JSON.stringify({
+        title: `SecTest ${ts}`,
+        cover_image: 'javascript:alert(1)',
+        questions: [{ question_text: 'Safe?', type: 'quiz_2', time_limit: 9999, points: 9999999, media_url: 'data:text/html,<script>', options: [{ option_text: 'True', is_correct: true }, { option_text: 'False', is_correct: false }] }]
+      })
+    });
+    assert.strictEqual(secQuiz.status, 201);
+    createdQuizIds.push(secQuiz.body.quiz.id);
+    const secDetails = await req(`/api/quizzes/${secQuiz.body.quiz.id}`, { headers: hdrA });
+    assert.strictEqual(secDetails.body.cover_image, '', 'javascript: cover_image must be stripped');
+    assert.strictEqual(secDetails.body.questions[0].media_url, '', 'data: media_url must be stripped');
+    assert.strictEqual(secDetails.body.questions[0].points, 10000, 'points must be capped at 10000');
+    assert.strictEqual(secDetails.body.questions[0].time_limit, 300, 'time_limit must be capped at 300');
+
+    const resetA = await req(`/api/auth/users/${idA}/password`, {
+      method: 'PUT',
+      headers: saHdr,
+      body: JSON.stringify({ newPassword: 'NewSecurePassword99!' })
+    });
+    assert.strictEqual(resetA.status, 200);
+    assert.strictEqual((await req('/api/quizzes', { headers: hdrA })).status, 401, 'Old JWT must be revoked immediately after password reset');
 
     // 7. Superadmin deletes user A and user B
     assert.strictEqual((await req(`/api/auth/users/${idA}`, { method: 'DELETE', headers: saHdr })).status, 200);

@@ -68,6 +68,10 @@ app.use((req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Frame-Options', 'DENY');
   res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  if (process.env.NODE_ENV === 'production') {
+    res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  }
   next();
 });
 app.use(express.json({ limit: '10mb' }));
@@ -92,6 +96,7 @@ app.get('/api/health', async (req, res) => {
 const authLimiter = createRateLimiter({ windowMs: 60000, max: 30, message: 'Too many auth attempts. Please wait a minute.' });
 const aiLimiter = createRateLimiter({ windowMs: 60000, max: 12, message: 'AI rate limit reached. Please wait a minute.' });
 const pinLimiter = createRateLimiter({ windowMs: 60000, max: 200, message: 'Too many PIN checks. Please try again shortly.' });
+const selfPacedLimiter = createRateLimiter({ windowMs: 60000, max: 240, message: 'Too many requests. Please slow down.' });
 
 // API Routes
 app.use('/api/auth/login', authLimiter);
@@ -99,6 +104,7 @@ app.use('/api/auth/signup', authLimiter);
 app.use('/api/quizzes/generate-ai', aiLimiter);
 app.use('/api/sessions/pin', pinLimiter);
 app.use('/api/sessions/lookup', pinLimiter);
+app.use('/api/sessions/:id/self-paced', selfPacedLimiter);
 app.use('/api/auth', authRoutes);
 app.use('/api/quizzes', quizRoutes);
 app.use('/api/sessions', sessionRoutes);
@@ -115,7 +121,7 @@ app.use((err, req, res, next) => {
 // Socket.io Real-time Handlers
 function leaveAllSessionRooms(socket) {
   for (const room of socket.rooms) {
-    if (room.startsWith('session:')) {
+    if (room.startsWith('session:') || room.startsWith('pg:')) {
       socket.leave(room);
     }
   }
@@ -123,6 +129,10 @@ function leaveAllSessionRooms(socket) {
   socket.hostSessionId = null;
   socket.playerId = null;
   socket.sessionId = null;
+  socket.pgIsHost = false;
+  socket.pgHostSessionId = null;
+  socket.pgPlayerId = null;
+  socket.pgSessionId = null;
 }
 
 io.on('connection', (socket) => {
@@ -403,6 +413,7 @@ io.on('connection', (socket) => {
         if (typeof callback === 'function') callback({ success: false, error: 'Unauthorized to host this Playground session' });
         return;
       }
+      leaveAllSessionRooms(socket);
       socket.pgIsHost = true;
       socket.pgHostSessionId = sessionId;
       socket.join(`pg:${sessionId}`);
@@ -437,6 +448,7 @@ io.on('connection', (socket) => {
         if (typeof callback === 'function') callback({ success: false, error: 'Playground session not found or ended' });
         return;
       }
+      leaveAllSessionRooms(socket);
       const res = playgroundManager.addPlayer(room.id, socket, nickname, playerId, reconnectToken, avatar);
       if (typeof callback === 'function') callback(res);
     } catch (err) {

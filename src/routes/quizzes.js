@@ -9,12 +9,25 @@ const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12
 function parsePoints(val) {
   if (val === undefined || val === null || val === '') return 1000;
   const num = Number(val);
-  return Number.isFinite(num) && num >= 0 ? Math.round(num) : 1000;
+  return Number.isFinite(num) && num >= 0 ? Math.min(Math.round(num), 10000) : 1000;
 }
 
 function parseTimeLimit(val) {
   const num = parseInt(val, 10);
-  return Number.isFinite(num) && num > 0 ? num : 20;
+  return Number.isFinite(num) && num >= 5 ? Math.min(num, 300) : 20;
+}
+
+function sanitizeSafeUrl(val) {
+  if (typeof val !== 'string') return '';
+  const clean = val.trim().slice(0, 2000);
+  if (!clean) return '';
+  try {
+    const parsed = new URL(clean);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return clean;
+    }
+  } catch {}
+  return '';
 }
 
 function normalizeQuestionType(val) {
@@ -58,7 +71,7 @@ async function insertQuestionsAndOptions(client, quizId, questions) {
         parseTimeLimit(q.time_limit),
         qType === 'poll' ? 0 : parsePoints(q.points),
         i,
-        String(q.media_url || '').slice(0, 2000),
+        sanitizeSafeUrl(q.media_url),
         String(q.explanation || '').slice(0, 2000)
       ]
     );
@@ -181,7 +194,7 @@ router.post('/', requireAuth, async (req, res) => {
   }
   const cleanTitle = title.trim().slice(0, 255);
   const cleanDesc = typeof description === 'string' ? description.slice(0, 2000) : '';
-  const cleanCover = typeof cover_image === 'string' ? cover_image.slice(0, 2000) : '';
+  const cleanCover = sanitizeSafeUrl(cover_image);
   const cleanTheme = sanitizeQuizTheme(theme);
 
   const client = await db.pool.connect();
@@ -226,7 +239,7 @@ router.put('/:id', requireAuth, async (req, res) => {
   }
   const cleanTitle = title.trim().slice(0, 255);
   const cleanDesc = typeof description === 'string' ? description.slice(0, 2000) : '';
-  const cleanCover = typeof cover_image === 'string' ? cover_image.slice(0, 2000) : '';
+  const cleanCover = sanitizeSafeUrl(cover_image);
   const cleanTheme = sanitizeQuizTheme(theme);
 
   // Verify ownership

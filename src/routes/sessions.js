@@ -721,20 +721,24 @@ router.post('/:id/self-paced/powerup', async (req, res) => {
     return res.status(400).json({ error: 'Valid questionId is required for 50/50' });
   }
 
+  const client = await db.pool.connect();
   try {
-    const sessRes = await db.query(
+    await client.query('BEGIN');
+    const sessRes = await client.query(
       `SELECT id, quiz_id FROM game_sessions WHERE id = $1 AND mode = 'self_paced' AND status = 'active'`,
       [id]
     );
     if (sessRes.rows.length === 0) {
+      await client.query('ROLLBACK');
       return res.status(404).json({ error: 'Challenge not active' });
     }
 
-    const pRes = await db.query(
-      'SELECT power_ups, active_powerups FROM session_players WHERE id = $1 AND session_id = $2',
+    const pRes = await client.query(
+      'SELECT power_ups, active_powerups FROM session_players WHERE id = $1 AND session_id = $2 FOR UPDATE',
       [playerId, id]
     );
     if (pRes.rows.length === 0) {
+      await client.query('ROLLBACK');
       return res.status(404).json({ error: 'Player not found' });
     }
 
@@ -742,22 +746,29 @@ router.post('/:id/self-paced/powerup', async (req, res) => {
     const activePowerUps = { ...(pRes.rows[0].active_powerups || {}) };
 
     if ((powerUps[type] || 0) <= 0) {
+      await client.query('ROLLBACK');
       return res.status(400).json({ error: 'No charges remaining for this power-up' });
     }
     if (activePowerUps[type]) {
+      await client.query('ROLLBACK');
       return res.status(400).json({ error: 'Power-up already active for this question' });
     }
 
     let eliminatedOptionIds = [];
     if (type === 'fifty_fifty') {
-      const qRes = await db.query('SELECT type FROM questions WHERE id = $1 AND quiz_id = $2', [questionId, sessRes.rows[0].quiz_id]);
-      if (qRes.rows.length === 0) return res.status(404).json({ error: 'Question not found' });
+      const qRes = await client.query('SELECT type FROM questions WHERE id = $1 AND quiz_id = $2', [questionId, sessRes.rows[0].quiz_id]);
+      if (qRes.rows.length === 0) {
+        await client.query('ROLLBACK');
+        return res.status(404).json({ error: 'Question not found' });
+      }
       if (qRes.rows[0].type === 'type_answer' || qRes.rows[0].type === 'poll' || qRes.rows[0].type === 'ordering') {
+        await client.query('ROLLBACK');
         return res.status(400).json({ error: '50/50 only applies to multiple choice questions' });
       }
-      const optsRes = await db.query('SELECT id, is_correct FROM options WHERE question_id = $1', [questionId]);
+      const optsRes = await client.query('SELECT id, is_correct FROM options WHERE question_id = $1', [questionId]);
       const wrongOpts = optsRes.rows.filter(o => !o.is_correct);
       if (optsRes.rows.length < 3 || wrongOpts.length === 0) {
+        await client.query('ROLLBACK');
         return res.status(400).json({ error: '50/50 requires at least 3 options' });
       }
       const shuffled = [...wrongOpts].sort(() => Math.random() - 0.5);
@@ -767,10 +778,11 @@ router.post('/:id/self-paced/powerup', async (req, res) => {
     powerUps[type] -= 1;
     activePowerUps[type] = true;
 
-    await db.query(
+    await client.query(
       'UPDATE session_players SET power_ups = $1::jsonb, active_powerups = $2::jsonb WHERE id = $3',
       [JSON.stringify(powerUps), JSON.stringify(activePowerUps), playerId]
     );
+    await client.query('COMMIT');
 
     res.json({
       success: true,
@@ -780,8 +792,11 @@ router.post('/:id/self-paced/powerup', async (req, res) => {
       eliminatedOptionIds
     });
   } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
     console.error('Self-paced powerup error:', err);
     res.status(500).json({ error: 'Failed to activate power-up' });
+  } finally {
+    client.release();
   }
 });
 
@@ -811,64 +826,75 @@ router.post('/:id/self-paced/answer', async (req, res) => {
     return res.status(400).json({ error: 'Valid questionId is required' });
   }
 
+  const client = await db.pool.connect();
   try {
-    const sessRes = await db.query(
+    await client.query('BEGIN');
+    const sessRes = await client.query(
       `SELECT id, quiz_id FROM game_sessions WHERE id = $1 AND mode = 'self_paced' AND status = 'active'`,
       [id]
     );
     if (sessRes.rows.length === 0) {
+      await client.query('ROLLBACK');
       return res.status(404).json({ error: 'Challenge has ended or does not exist' });
     }
     const quizId = sessRes.rows[0].quiz_id;
 
-    const alreadyRes = await db.query(
+    // Lock player row first so parallel duplicate requests serialize cleanly
+    const playerRes = await client.query(
+      'SELECT score, streak, power_ups, active_powerups FROM session_players WHERE id = $1 AND session_id = $2 FOR UPDATE',
+      [playerId, id]
+    );
+    if (playerRes.rows.length === 0) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'Player not found in session' });
+    }
+
+    const alreadyRes = await client.query(
       'SELECT id, is_correct, redemption_used FROM player_answers WHERE session_id = $1 AND player_id = $2 AND question_id = $3',
       [id, playerId, questionId]
     );
 
     if (isRedemption) {
       if (alreadyRes.rows.length === 0) {
+        await client.query('ROLLBACK');
         return res.status(400).json({ error: 'You must answer a question before redeeming it' });
       }
       if (alreadyRes.rows[0].is_correct) {
+        await client.query('ROLLBACK');
         return res.status(409).json({ error: 'Question was already answered correctly' });
       }
       if (alreadyRes.rows[0].redemption_used) {
+        await client.query('ROLLBACK');
         return res.status(409).json({ error: 'Redemption already used for this question' });
       }
-      const usedRes = await db.query(
+      const usedRes = await client.query(
         'SELECT COUNT(*)::int AS cnt FROM player_answers WHERE session_id = $1 AND player_id = $2 AND redemption_used = true',
         [id, playerId]
       );
       if ((usedRes.rows[0]?.cnt || 0) >= 2) {
+        await client.query('ROLLBACK');
         return res.status(400).json({ error: 'Maximum of 2 redemption chances used' });
       }
     } else if (alreadyRes.rows.length > 0) {
+      await client.query('ROLLBACK');
       return res.status(409).json({ error: 'Question already answered' });
     }
 
-    const qRes = await db.query(
+    const qRes = await client.query(
       'SELECT * FROM questions WHERE id = $1 AND quiz_id = $2',
       [questionId, quizId]
     );
     if (qRes.rows.length === 0) {
+      await client.query('ROLLBACK');
       return res.status(404).json({ error: 'Question not found' });
     }
     const q = qRes.rows[0];
 
-    const optsRes = await db.query(
+    const optsRes = await client.query(
       'SELECT * FROM options WHERE question_id = $1 ORDER BY color_index ASC',
       [questionId]
     );
     const options = optsRes.rows;
-
-    const playerRes = await db.query(
-      'SELECT score, streak, power_ups, active_powerups FROM session_players WHERE id = $1 AND session_id = $2',
-      [playerId, id]
-    );
-    if (playerRes.rows.length === 0) {
-      return res.status(404).json({ error: 'Player not found in session' });
-    }
 
     let currentScore = playerRes.rows[0].score || 0;
     let currentStreak = playerRes.rows[0].streak || 0;
@@ -880,6 +906,7 @@ router.post('/:id/self-paced/answer', async (req, res) => {
 
     const graded = gradeAnswer({ ...q, options }, { optionId, optionIds, orderedIds, answerText });
     if (graded.error) {
+      await client.query('ROLLBACK');
       return res.status(400).json({ error: graded.error });
     }
 
@@ -937,7 +964,7 @@ router.post('/:id/self-paced/answer', async (req, res) => {
     }
 
     if (isRedemption) {
-      await db.query(
+      await client.query(
         `UPDATE player_answers
          SET option_id = $1, answer_text = $2, answer_json = $3::jsonb,
              is_correct = $4, points_awarded = points_awarded + $5,
@@ -946,17 +973,18 @@ router.post('/:id/self-paced/answer', async (req, res) => {
         [chosenOptionId, storedAnswerText, answerJson ? JSON.stringify(answerJson) : null, isCorrect, pointsAwarded, alreadyRes.rows[0].id]
       );
     } else {
-      await db.query(
+      await client.query(
         `INSERT INTO player_answers (session_id, player_id, question_id, option_id, answer_text, answer_json, is_correct, time_taken_ms, points_awarded)
          VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9)`,
         [id, playerId, questionId, chosenOptionId, storedAnswerText, answerJson ? JSON.stringify(answerJson) : null, isCorrect, safeTimeMs, pointsAwarded]
       );
     }
 
-    await db.query(
+    await client.query(
       `UPDATE session_players SET score = $1, streak = $2, power_ups = $3::jsonb, active_powerups = '{}'::jsonb WHERE id = $4`,
       [currentScore, currentStreak, JSON.stringify(powerUps), playerId]
     );
+    await client.query('COMMIT');
 
     const correctOptions = isPoll
       ? []
@@ -985,8 +1013,14 @@ router.post('/:id/self-paced/answer', async (req, res) => {
       correctOptions
     });
   } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    if (err.code === '23505') {
+      return res.status(409).json({ error: 'Question already answered' });
+    }
     console.error('Self-paced answer error:', err);
     res.status(500).json({ error: 'Failed to submit answer' });
+  } finally {
+    client.release();
   }
 });
 

@@ -1,3 +1,4 @@
+const crypto = require('crypto');
 const jwt = require('jsonwebtoken');
 const db = require('../db');
 
@@ -5,8 +6,20 @@ const db = require('../db');
 const userStatusCache = new Map();
 const STATUS_CACHE_TTL_MS = 30000;
 
+let ephemeralDevSecret = null;
+
 function getJwtSecret() {
-  return process.env.JWT_SECRET || 'fallback_secret';
+  const secret = process.env.JWT_SECRET;
+  if (secret && typeof secret === 'string' && secret.trim().length >= 16) {
+    return secret;
+  }
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('JWT_SECRET must be configured with at least 16 characters in production');
+  }
+  if (!ephemeralDevSecret) {
+    ephemeralDevSecret = crypto.randomBytes(32).toString('hex');
+  }
+  return ephemeralDevSecret;
 }
 
 function invalidateUserStatusCache(userId) {
@@ -22,22 +35,32 @@ async function verifyAuthToken(token) {
 
   if (decoded.role !== 'superadmin' && decoded.userId) {
     const cached = userStatusCache.get(decoded.userId);
-    let status = cached && cached.expiresAt > Date.now() ? cached.status : null;
+    let record = cached && cached.expiresAt > Date.now() ? cached : null;
 
-    if (!status) {
-      const userRes = await db.query('SELECT status FROM users WHERE id = $1', [decoded.userId]);
-      status = userRes.rows[0]?.status || 'missing';
-      userStatusCache.set(decoded.userId, {
-        status,
+    if (!record) {
+      const userRes = await db.query(
+        'SELECT status, COALESCE(token_version, 1) AS token_version FROM users WHERE id = $1',
+        [decoded.userId]
+      );
+      record = {
+        status: userRes.rows[0]?.status || 'missing',
+        tokenVersion: Number(userRes.rows[0]?.token_version || 1),
         expiresAt: Date.now() + STATUS_CACHE_TTL_MS
-      });
+      };
+      userStatusCache.set(decoded.userId, record);
       if (userStatusCache.size > 1000) {
         userStatusCache.clear();
       }
     }
 
-    if (status !== 'approved') {
+    if (record.status !== 'approved') {
       throw new Error('Account is no longer active or approved');
+    }
+
+    // Revoke stale tokens after password change / reset (legacy tokens without tv claim treated as 1)
+    const tokenVersionClaim = Number.isInteger(decoded.tv) ? decoded.tv : 1;
+    if (tokenVersionClaim !== record.tokenVersion) {
+      throw new Error('Token revoked due to password update');
     }
   }
 
