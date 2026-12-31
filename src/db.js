@@ -82,9 +82,22 @@ async function initDb(retries = 3) {
         password_hash TEXT NOT NULL,
         role VARCHAR(50) DEFAULT 'admin',
         status VARCHAR(50) DEFAULT 'pending',
+        admin_nickname VARCHAR(100),
         created_at TIMESTAMPTZ DEFAULT NOW(),
         updated_at TIMESTAMPTZ DEFAULT NOW()
       );
+
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS admin_nickname VARCHAR(100);
+
+      UPDATE users
+      SET admin_nickname = CASE LOWER(email)
+        WHEN 'erodesanthos@gmail.com' THEN 'myself'
+        WHEN 'jaison7373@gmail.com' THEN 'jaison'
+        WHEN 'swedham.cs25@bitsathy.ac.in' THEN 'swedha akka'
+        ELSE admin_nickname
+      END
+      WHERE LOWER(email) IN ('erodesanthos@gmail.com', 'jaison7373@gmail.com', 'swedham.cs25@bitsathy.ac.in')
+        AND (admin_nickname IS NULL OR BTRIM(admin_nickname) = '');
 
       DROP TABLE IF EXISTS signup_otps;
 
@@ -95,12 +108,15 @@ async function initDb(retries = 3) {
         description TEXT,
         cover_image TEXT,
         shuffle_options BOOLEAN DEFAULT false,
+        shuffle_questions BOOLEAN DEFAULT false,
         created_at TIMESTAMPTZ DEFAULT NOW(),
         updated_at TIMESTAMPTZ DEFAULT NOW()
       );
 
       ALTER TABLE quizzes ADD COLUMN IF NOT EXISTS user_id UUID REFERENCES users(id) ON DELETE SET NULL;
       ALTER TABLE quizzes ADD COLUMN IF NOT EXISTS shuffle_options BOOLEAN DEFAULT false;
+      ALTER TABLE quizzes ADD COLUMN IF NOT EXISTS shuffle_questions BOOLEAN DEFAULT false;
+      ALTER TABLE quizzes ADD COLUMN IF NOT EXISTS theme JSONB DEFAULT '{}'::jsonb;
 
       CREATE TABLE IF NOT EXISTS questions (
         id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -111,8 +127,11 @@ async function initDb(retries = 3) {
         points INT DEFAULT 1000,
         slide_order INT NOT NULL,
         media_url TEXT,
+        explanation TEXT,
         created_at TIMESTAMPTZ DEFAULT NOW()
       );
+
+      ALTER TABLE questions ADD COLUMN IF NOT EXISTS explanation TEXT;
 
       CREATE TABLE IF NOT EXISTS options (
         id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -127,6 +146,7 @@ async function initDb(retries = 3) {
         quiz_id UUID NOT NULL REFERENCES quizzes(id) ON DELETE CASCADE,
         pin VARCHAR(8) NOT NULL,
         status VARCHAR(20) DEFAULT 'lobby',
+        mode VARCHAR(20) DEFAULT 'live',
         current_question_index INT DEFAULT -1,
         paused_state JSONB,
         started_at TIMESTAMPTZ DEFAULT NOW(),
@@ -134,16 +154,23 @@ async function initDb(retries = 3) {
       );
 
       ALTER TABLE game_sessions ADD COLUMN IF NOT EXISTS paused_state JSONB;
+      ALTER TABLE game_sessions ADD COLUMN IF NOT EXISTS mode VARCHAR(20) DEFAULT 'live';
+      ALTER TABLE game_sessions ADD COLUMN IF NOT EXISTS settings JSONB DEFAULT '{}'::jsonb;
 
       CREATE TABLE IF NOT EXISTS session_players (
         id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
         session_id UUID NOT NULL REFERENCES game_sessions(id) ON DELETE CASCADE,
         nickname VARCHAR(100) NOT NULL,
+        avatar VARCHAR(20) DEFAULT '🎯',
         score INT DEFAULT 0,
         streak INT DEFAULT 0,
         rank INT DEFAULT 0,
         joined_at TIMESTAMPTZ DEFAULT NOW()
       );
+
+      ALTER TABLE session_players ADD COLUMN IF NOT EXISTS avatar VARCHAR(20) DEFAULT '🎯';
+      ALTER TABLE session_players ADD COLUMN IF NOT EXISTS power_ups JSONB DEFAULT '{"fifty_fifty":1,"double_points":1,"streak_shield":1}'::jsonb;
+      ALTER TABLE session_players ADD COLUMN IF NOT EXISTS active_powerups JSONB DEFAULT '{}'::jsonb;
 
       CREATE TABLE IF NOT EXISTS player_answers (
         id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -151,11 +178,16 @@ async function initDb(retries = 3) {
         player_id UUID NOT NULL REFERENCES session_players(id) ON DELETE CASCADE,
         question_id UUID NOT NULL REFERENCES questions(id) ON DELETE CASCADE,
         option_id UUID REFERENCES options(id) ON DELETE SET NULL,
+        answer_text TEXT,
         is_correct BOOLEAN DEFAULT false,
         time_taken_ms INT DEFAULT 0,
         points_awarded INT DEFAULT 0,
         answered_at TIMESTAMPTZ DEFAULT NOW()
       );
+
+      ALTER TABLE player_answers ADD COLUMN IF NOT EXISTS answer_text TEXT;
+      ALTER TABLE player_answers ADD COLUMN IF NOT EXISTS answer_json JSONB;
+      ALTER TABLE player_answers ADD COLUMN IF NOT EXISTS redemption_used BOOLEAN DEFAULT false;
 
       CREATE INDEX IF NOT EXISTS idx_users_email ON users(email);
       CREATE INDEX IF NOT EXISTS idx_users_status ON users(status);
@@ -215,13 +247,13 @@ function flushSessionPlayers() {
   let paramIdx = 1;
 
   for (const item of batch) {
-    valueClauses.push(`($${paramIdx}::uuid, $${paramIdx + 1}::uuid, $${paramIdx + 2}, 0, 0)`);
-    params.push(item.id, item.sessionId, item.nickname);
-    paramIdx += 3;
+    valueClauses.push(`($${paramIdx}::uuid, $${paramIdx + 1}::uuid, $${paramIdx + 2}, $${paramIdx + 3}, 0, 0)`);
+    params.push(item.id, item.sessionId, item.nickname, item.avatar || '🎯');
+    paramIdx += 4;
   }
 
   const queryText = `
-    INSERT INTO session_players (id, session_id, nickname, score, streak)
+    INSERT INTO session_players (id, session_id, nickname, avatar, score, streak)
     VALUES ${valueClauses.join(', ')}
     ON CONFLICT (id) DO NOTHING
   `;
@@ -275,21 +307,23 @@ function flushAnswers() {
         let paramIdx = 1;
 
         for (const item of batch) {
-          valueClauses.push(`($${paramIdx}, $${paramIdx + 1}, $${paramIdx + 2}, $${paramIdx + 3}, $${paramIdx + 4}, $${paramIdx + 5}, $${paramIdx + 6})`);
+          valueClauses.push(`($${paramIdx}, $${paramIdx + 1}, $${paramIdx + 2}, $${paramIdx + 3}, $${paramIdx + 4}, $${paramIdx + 5}, $${paramIdx + 6}, $${paramIdx + 7}, $${paramIdx + 8}::jsonb)`);
           params.push(
             item.sessionId,
             item.playerId,
             item.questionId,
             item.optionId || null,
+            item.answerText || null,
             item.isCorrect,
             item.timeTakenMs || 0,
-            item.pointsAwarded || 0
+            item.pointsAwarded || 0,
+            item.answerJson ? JSON.stringify(item.answerJson) : null
           );
-          paramIdx += 7;
+          paramIdx += 9;
         }
 
         const queryText = `
-          INSERT INTO player_answers (session_id, player_id, question_id, option_id, is_correct, time_taken_ms, points_awarded)
+          INSERT INTO player_answers (session_id, player_id, question_id, option_id, answer_text, is_correct, time_taken_ms, points_awarded, answer_json)
           VALUES ${valueClauses.join(', ')}
         `;
 

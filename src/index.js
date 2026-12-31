@@ -8,6 +8,7 @@ require('dotenv').config({ path: path.join(__dirname, '..', '.env') });
 
 const db = require('./db');
 const gameManager = require('./gameManager');
+const playgroundManager = require('./playgroundManager');
 const authRoutes = require('./routes/auth');
 const quizRoutes = require('./routes/quizzes');
 const sessionRoutes = require('./routes/sessions');
@@ -59,6 +60,7 @@ const io = new Server(server, {
 });
 
 gameManager.setIO(io);
+playgroundManager.setIO(io);
 
 // Middleware & Security Headers
 app.use(cors({ origin: corsOriginCheck }));
@@ -132,10 +134,10 @@ io.on('connection', (socket) => {
   // 1. Participant joins a game lobby
   socket.on('join-lobby', async (payload, callback) => {
     try {
-      const { sessionId, pin, nickname, playerId, reconnectToken } = payload && typeof payload === 'object' ? payload : {};
+      const { sessionId, pin, nickname, avatar, playerId, reconnectToken } = payload && typeof payload === 'object' ? payload : {};
       const targetId = sessionId || pin;
       leaveAllSessionRooms(socket);
-      const res = await gameManager.addPlayer(targetId, socket, nickname, playerId, reconnectToken);
+      const res = await gameManager.addPlayer(targetId, socket, nickname, playerId, reconnectToken, avatar);
       if (typeof callback === 'function') {
         callback(res);
       }
@@ -191,7 +193,9 @@ io.on('connection', (socket) => {
       const playerList = Array.from(game.players.values()).map(p => ({
         id: p.id,
         nickname: p.nickname,
-        score: p.score
+        avatar: p.avatar || '🎯',
+        score: p.score,
+        ready: !!p.ready
       }));
 
       const currentQData = gameManager.buildSanitizedQuestion(game);
@@ -202,7 +206,9 @@ io.on('connection', (socket) => {
           game: {
             id: game.id,
             pin: game.pin,
+            mode: game.mode || 'live',
             title: game.quiz.title,
+            quizTheme: game.quiz?.theme || {},
             state: game.state,
             isLocked: !!game.isLocked,
             pausedFromState: game.pausedFromState || null,
@@ -319,16 +325,153 @@ io.on('connection', (socket) => {
   // 8. Participant submits an answer (strictly bound to this socket's joined player & session)
   socket.on('submit-answer', async (payload, callback) => {
     try {
-      const { sessionId, playerId, optionId } = payload && typeof payload === 'object' ? payload : {};
+      const { sessionId, playerId, optionId, optionIds, orderedIds, answerText, wagerTier } = payload && typeof payload === 'object' ? payload : {};
       if (!socket.sessionId || !socket.playerId || sessionId !== socket.sessionId || playerId !== socket.playerId) {
         if (typeof callback === 'function') callback({ success: false, error: 'Unauthorized player submission' });
         return;
       }
-      const res = await gameManager.submitAnswer(socket.sessionId, socket.playerId, optionId);
+      const res = await gameManager.submitAnswer(socket.sessionId, socket.playerId, {
+        optionId,
+        optionIds,
+        orderedIds,
+        answerText,
+        wagerTier
+      });
       if (typeof callback === 'function') callback(res);
     } catch (err) {
       console.error('Socket submit-answer error:', err);
       if (typeof callback === 'function') callback({ success: false, error: 'Submission failed' });
+    }
+  });
+
+  // 8.5 Participant toggles lobby Ready status
+  socket.on('player-toggle-ready', (payload, callback) => {
+    const { sessionId, playerId } = payload && typeof payload === 'object' ? payload : {};
+    if (!socket.sessionId || !socket.playerId || sessionId !== socket.sessionId || playerId !== socket.playerId) {
+      if (typeof callback === 'function') callback({ success: false, error: 'Unauthorized player action' });
+      return;
+    }
+    const res = gameManager.toggleReady(socket.sessionId, socket.playerId);
+    if (typeof callback === 'function') callback(res);
+  });
+
+  // 8.6 Participant activates a Wayground-style Power-Up
+  socket.on('use-powerup', (payload, callback) => {
+    const { sessionId, playerId, type } = payload && typeof payload === 'object' ? payload : {};
+    if (!socket.sessionId || !socket.playerId || sessionId !== socket.sessionId || playerId !== socket.playerId) {
+      if (typeof callback === 'function') callback({ success: false, error: 'Unauthorized player action' });
+      return;
+    }
+    const res = gameManager.usePowerUp(socket.sessionId, socket.playerId, type);
+    if (typeof callback === 'function') callback(res);
+  });
+
+  // 8.7 Participant sends a live floating emoji reaction
+  socket.on('send-reaction', (payload, callback) => {
+    const { sessionId, playerId, emoji } = payload && typeof payload === 'object' ? payload : {};
+    if (!socket.sessionId || !socket.playerId || sessionId !== socket.sessionId || playerId !== socket.playerId) {
+      if (typeof callback === 'function') callback({ success: false, error: 'Unauthorized player reaction' });
+      return;
+    }
+    const res = gameManager.triggerReaction(socket.sessionId, socket.playerId, emoji);
+    if (typeof callback === 'function') callback(res);
+  });
+
+  // ========================================================
+  // PLAYGROUND ARENA SOCKET HANDLERS (5 Arcade Game Modes)
+  // ========================================================
+  socket.on('pg-host-join', async (payload, callback) => {
+    try {
+      const { sessionId, token } = payload && typeof payload === 'object' ? payload : {};
+      const room = playgroundManager.getRoom(sessionId);
+      if (!room) {
+        if (typeof callback === 'function') callback({ success: false, error: 'Playground room not active' });
+        return;
+      }
+      if (!token) {
+        if (typeof callback === 'function') callback({ success: false, error: 'Unauthorized: Missing host token' });
+        return;
+      }
+      let decoded;
+      try {
+        decoded = await verifyAuthToken(token);
+      } catch {
+        if (typeof callback === 'function') callback({ success: false, error: 'Unauthorized: Invalid token' });
+        return;
+      }
+      if (decoded.role === 'superadmin' || !room.quiz?.user_id || room.quiz.user_id !== decoded.userId) {
+        if (typeof callback === 'function') callback({ success: false, error: 'Unauthorized to host this Playground session' });
+        return;
+      }
+      socket.pgIsHost = true;
+      socket.pgHostSessionId = sessionId;
+      socket.join(`pg:${sessionId}`);
+      socket.join(`pg:${sessionId}:host`);
+      if (typeof callback === 'function') callback({ success: true, snapshot: playgroundManager.buildSnapshot(room) });
+    } catch (err) {
+      console.error('Socket pg-host-join error:', err);
+      if (typeof callback === 'function') callback({ success: false, error: 'Playground host join failed' });
+    }
+  });
+
+  socket.on('pg-host-action', async (payload, callback) => {
+    try {
+      const { sessionId, action, data } = payload && typeof payload === 'object' ? payload : {};
+      if (!socket.pgIsHost || !sessionId || socket.pgHostSessionId !== sessionId) {
+        if (typeof callback === 'function') callback({ success: false, error: 'Unauthorized host action' });
+        return;
+      }
+      const res = await playgroundManager.hostAction(sessionId, action, data || {});
+      if (typeof callback === 'function') callback(res);
+    } catch (err) {
+      console.error('Socket pg-host-action error:', err);
+      if (typeof callback === 'function') callback({ success: false, error: 'Host action failed' });
+    }
+  });
+
+  socket.on('pg-player-join', (payload, callback) => {
+    try {
+      const { sessionId, pin, nickname, avatar, playerId, reconnectToken } = payload && typeof payload === 'object' ? payload : {};
+      let room = playgroundManager.getRoom(sessionId) || playgroundManager.getRoomByPin(pin);
+      if (!room) {
+        if (typeof callback === 'function') callback({ success: false, error: 'Playground session not found or ended' });
+        return;
+      }
+      const res = playgroundManager.addPlayer(room.id, socket, nickname, playerId, reconnectToken, avatar);
+      if (typeof callback === 'function') callback(res);
+    } catch (err) {
+      console.error('Socket pg-player-join error:', err);
+      if (typeof callback === 'function') callback({ success: false, error: 'Failed to join Playground' });
+    }
+  });
+
+  socket.on('pg-player-answer', (payload, callback) => {
+    try {
+      const { sessionId, playerId, optionId, optionIds, orderedIds, answerText } = payload && typeof payload === 'object' ? payload : {};
+      if (!socket.pgSessionId || !socket.pgPlayerId || sessionId !== socket.pgSessionId || playerId !== socket.pgPlayerId) {
+        if (typeof callback === 'function') callback({ success: false, error: 'Unauthorized player submission' });
+        return;
+      }
+      const res = playgroundManager.playerAnswer(socket.pgSessionId, socket.pgPlayerId, { optionId, optionIds, orderedIds, answerText });
+      if (typeof callback === 'function') callback(res);
+    } catch (err) {
+      console.error('Socket pg-player-answer error:', err);
+      if (typeof callback === 'function') callback({ success: false, error: 'Answer failed' });
+    }
+  });
+
+  socket.on('pg-player-action', (payload, callback) => {
+    try {
+      const { sessionId, playerId, action, data } = payload && typeof payload === 'object' ? payload : {};
+      if (!socket.pgSessionId || !socket.pgPlayerId || sessionId !== socket.pgSessionId || playerId !== socket.pgPlayerId) {
+        if (typeof callback === 'function') callback({ success: false, error: 'Unauthorized player action' });
+        return;
+      }
+      const res = playgroundManager.playerAction(socket.pgSessionId, socket.pgPlayerId, action, data || {});
+      if (typeof callback === 'function') callback(res);
+    } catch (err) {
+      console.error('Socket pg-player-action error:', err);
+      if (typeof callback === 'function') callback({ success: false, error: 'Action failed' });
     }
   });
 
@@ -364,9 +507,9 @@ async function startServer() {
     }
 
     await db.initDb();
-    // Mark orphaned active/lobby sessions from prior server runs as finished (keep 'paused' sessions intact so hosts can resume!)
+    // Mark orphaned live & playground active/lobby sessions from prior server runs as finished (keep 'paused' and 'self_paced' sessions intact!)
     await db.query(
-      `UPDATE game_sessions SET status = 'finished', ended_at = COALESCE(ended_at, NOW()) WHERE status IN ('lobby', 'active')`
+      `UPDATE game_sessions SET status = 'finished', ended_at = COALESCE(ended_at, NOW()) WHERE status IN ('lobby', 'active') AND COALESCE(mode, 'live') IN ('live', 'playground')`
     );
     server.listen(PORT, '0.0.0.0', () => {
       console.log(`===============================================`);

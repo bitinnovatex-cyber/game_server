@@ -1,6 +1,7 @@
 const express = require('express');
 const { requireAuth } = require('../middleware/auth');
 const db = require('../db');
+const { generateQuizQuestions, enhanceQuestion } = require('../utils/aiGenerator');
 
 const router = express.Router();
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -16,21 +17,49 @@ function parseTimeLimit(val) {
   return Number.isFinite(num) && num > 0 ? num : 20;
 }
 
+function normalizeQuestionType(val) {
+  if (['quiz_2', 'quiz_4', 'multi_select', 'ordering', 'type_answer', 'poll'].includes(val)) return val;
+  return 'quiz_4';
+}
+
+function sanitizeQuizTheme(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const hexOk = (v) => typeof v === 'string' && /^#[0-9a-fA-F]{6}$/.test(v.trim());
+  const presets = ['ember', 'ocean', 'forest', 'midnight', 'bronze', 'arctic', 'custom'];
+  const cards = ['rounded', 'sharp', 'elevated', 'outlined'];
+  const fonts = ['modern', 'editorial', 'technical'];
+  const backdrops = ['solid', 'grid', 'gradient', 'spotlight'];
+  const layouts = ['grid_2x2', 'list_stack'];
+  const animations = ['smooth', 'snappy', 'cinematic', 'kinetic'];
+  return {
+    preset: presets.includes(src.preset) ? src.preset : 'ember',
+    primaryColor: hexOk(src.primaryColor) ? src.primaryColor.trim() : '#c2410c',
+    accentColor: hexOk(src.accentColor) ? src.accentColor.trim() : '#d97706',
+    cardStyle: cards.includes(src.cardStyle) ? src.cardStyle : 'rounded',
+    fontStyle: fonts.includes(src.fontStyle) ? src.fontStyle : 'modern',
+    backdrop: backdrops.includes(src.backdrop) ? src.backdrop : 'grid',
+    layout: layouts.includes(src.layout) ? src.layout : 'grid_2x2',
+    animation: animations.includes(src.animation) ? src.animation : 'smooth'
+  };
+}
+
 async function insertQuestionsAndOptions(client, quizId, questions) {
   const safeQuestions = questions.slice(0, 100);
   for (let i = 0; i < safeQuestions.length; i++) {
     const q = safeQuestions[i] || {};
+    const qType = normalizeQuestionType(q.type);
     const qRes = await client.query(
-      `INSERT INTO questions (quiz_id, question_text, type, time_limit, points, slide_order, media_url)
-       VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id`,
+      `INSERT INTO questions (quiz_id, question_text, type, time_limit, points, slide_order, media_url, explanation)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id`,
       [
         quizId,
         String(q.question_text || 'Untitled Question').slice(0, 1000),
-        q.type === 'quiz_2' ? 'quiz_2' : 'quiz_4',
+        qType,
         parseTimeLimit(q.time_limit),
-        parsePoints(q.points),
+        qType === 'poll' ? 0 : parsePoints(q.points),
         i,
-        String(q.media_url || '').slice(0, 2000)
+        String(q.media_url || '').slice(0, 2000),
+        String(q.explanation || '').slice(0, 2000)
       ]
     );
     const questionId = qRes.rows[0].id;
@@ -42,7 +71,7 @@ async function insertQuestionsAndOptions(client, quizId, questions) {
       await client.query(
         `INSERT INTO options (question_id, option_text, is_correct, color_index)
          VALUES ($1, $2, $3, $4)`,
-        [questionId, String(opt.option_text || '').slice(0, 500), !!opt.is_correct, colorIndex]
+        [questionId, String(opt.option_text || '').slice(0, 500), (qType === 'type_answer' || qType === 'ordering') ? true : !!opt.is_correct, colorIndex]
       );
     }
   }
@@ -52,10 +81,11 @@ async function insertQuestionsAndOptions(client, quizId, questions) {
 router.get('/', requireAuth, async (req, res) => {
   try {
     if (req.user.role === 'superadmin') {
-      // Super admin can see all quizzes across all users with creator email
+      // Super admin can see all quizzes across all users with creator email & private nickname
       const result = await db.query(`
         SELECT q.*, 
           COALESCE(u.email, 'Admin') as creator_email,
+          u.admin_nickname as creator_nickname,
           (SELECT COUNT(*)::int FROM questions WHERE quiz_id = q.id) as question_count
         FROM quizzes q
         LEFT JOIN users u ON q.user_id = u.id
@@ -89,7 +119,7 @@ router.get('/:id', requireAuth, async (req, res) => {
     let quizResult;
     if (req.user.role === 'superadmin') {
       quizResult = await db.query(`
-        SELECT q.*, COALESCE(u.email, 'Admin') as creator_email 
+        SELECT q.*, COALESCE(u.email, 'Admin') as creator_email, u.admin_nickname as creator_nickname
         FROM quizzes q 
         LEFT JOIN users u ON q.user_id = u.id 
         WHERE q.id = $1
@@ -145,22 +175,23 @@ router.post('/', requireAuth, async (req, res) => {
     return res.status(403).json({ error: 'Super Admin has read-only access to quizzes. Please use an Admin account to create quizzes.' });
   }
 
-  const { title, description, cover_image, shuffle_options = false, questions = [] } = req.body || {};
+  const { title, description, cover_image, shuffle_options = false, shuffle_questions = false, theme = {}, questions = [] } = req.body || {};
   if (typeof title !== 'string' || !title.trim()) {
     return res.status(400).json({ error: 'Title is required' });
   }
   const cleanTitle = title.trim().slice(0, 255);
   const cleanDesc = typeof description === 'string' ? description.slice(0, 2000) : '';
   const cleanCover = typeof cover_image === 'string' ? cover_image.slice(0, 2000) : '';
+  const cleanTheme = sanitizeQuizTheme(theme);
 
   const client = await db.pool.connect();
   try {
     await client.query('BEGIN');
 
     const quizRes = await client.query(
-      `INSERT INTO quizzes (title, description, cover_image, shuffle_options, user_id) 
-       VALUES ($1, $2, $3, $4, $5) RETURNING *`,
-      [cleanTitle, cleanDesc, cleanCover, !!shuffle_options, req.user.userId]
+      `INSERT INTO quizzes (title, description, cover_image, shuffle_options, shuffle_questions, theme, user_id) 
+       VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7) RETURNING *`,
+      [cleanTitle, cleanDesc, cleanCover, !!shuffle_options, !!shuffle_questions, JSON.stringify(cleanTheme), req.user.userId]
     );
     const newQuiz = quizRes.rows[0];
 
@@ -188,7 +219,7 @@ router.put('/:id', requireAuth, async (req, res) => {
   if (!UUID_REGEX.test(id)) {
     return res.status(400).json({ error: 'Invalid quiz ID format' });
   }
-  const { title, description, cover_image, shuffle_options = false, questions = [] } = req.body || {};
+  const { title, description, cover_image, shuffle_options = false, shuffle_questions = false, theme = {}, questions = [] } = req.body || {};
 
   if (typeof title !== 'string' || !title.trim()) {
     return res.status(400).json({ error: 'Title is required' });
@@ -196,6 +227,7 @@ router.put('/:id', requireAuth, async (req, res) => {
   const cleanTitle = title.trim().slice(0, 255);
   const cleanDesc = typeof description === 'string' ? description.slice(0, 2000) : '';
   const cleanCover = typeof cover_image === 'string' ? cover_image.slice(0, 2000) : '';
+  const cleanTheme = sanitizeQuizTheme(theme);
 
   // Verify ownership
   const checkOwner = await db.query('SELECT user_id FROM quizzes WHERE id = $1', [id]);
@@ -211,9 +243,9 @@ router.put('/:id', requireAuth, async (req, res) => {
     await client.query('BEGIN');
 
     await client.query(
-      `UPDATE quizzes SET title = $1, description = $2, cover_image = $3, shuffle_options = $4, updated_at = NOW()
-       WHERE id = $5 AND user_id = $6`,
-      [cleanTitle, cleanDesc, cleanCover, !!shuffle_options, id, req.user.userId]
+      `UPDATE quizzes SET title = $1, description = $2, cover_image = $3, shuffle_options = $4, shuffle_questions = $5, theme = $6::jsonb, updated_at = NOW()
+       WHERE id = $7 AND user_id = $8`,
+      [cleanTitle, cleanDesc, cleanCover, !!shuffle_options, !!shuffle_questions, JSON.stringify(cleanTheme), id, req.user.userId]
     );
 
     // Delete old questions (options cascade deleted)
@@ -269,9 +301,9 @@ router.post('/:id/duplicate', requireAuth, async (req, res) => {
     await client.query('BEGIN');
     const copyTitle = `${orig.title} (Copy)`.slice(0, 255);
     const newQuizRes = await client.query(
-      `INSERT INTO quizzes (title, description, cover_image, shuffle_options, user_id)
-       VALUES ($1, $2, $3, $4, $5) RETURNING *`,
-      [copyTitle, orig.description || '', orig.cover_image || '', !!orig.shuffle_options, req.user.userId]
+      `INSERT INTO quizzes (title, description, cover_image, shuffle_options, shuffle_questions, theme, user_id)
+       VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7) RETURNING *`,
+      [copyTitle, orig.description || '', orig.cover_image || '', !!orig.shuffle_options, !!orig.shuffle_questions, JSON.stringify(sanitizeQuizTheme(orig.theme)), req.user.userId]
     );
     const duplicated = newQuizRes.rows[0];
 
@@ -315,117 +347,48 @@ router.delete('/:id', requireAuth, async (req, res) => {
   }
 });
 
-// 6. AI Question Generator using Gemini API
+// 6. Robust AI Question Generator (supports all 6 types + mixed, difficulty, tone, audience, language, source notes & batching)
 router.post('/generate-ai', requireAuth, async (req, res) => {
-  const { topic, count = 5, type = 'quiz_4' } = req.body || {};
+  if (req.user.role === 'superadmin') {
+    return res.status(403).json({ error: 'Super Admin has read-only access.' });
+  }
   const apiKey = process.env.gemini_api_key;
-
   if (!apiKey) {
     return res.status(500).json({ error: 'Gemini API key is not configured in environment' });
   }
-  if (typeof topic !== 'string' || !topic.trim()) {
-    return res.status(400).json({ error: 'Topic or content prompt is required' });
-  }
-  const cleanTopic = topic.trim().slice(0, 5000);
 
-  const numQuestions = Math.min(Math.max(parseInt(count, 10) || 5, 1), 50);
-  const prompt = `You are a quiz master creating an engaging, high-energy live quiz for PS SkillSift.
-Topic/Source Material: "${cleanTopic}".
-Generate ${numQuestions} engaging, accurate questions.
-Question Type: ${type === 'quiz_2' ? 'True/False (2 choices)' : 'Multiple Choice (4 choices)'}.
-
-Return ONLY a pure JSON array (no markdown code blocks, no backticks, no explanations) where each item has this exact schema:
-[
-  {
-    "question_text": "The question text here",
-    "type": "${type}",
-    "time_limit": 20,
-    "points": 1000,
-    "options": [
-      { "option_text": "Choice 1", "is_correct": true },
-      { "option_text": "Choice 2", "is_correct": false },
-      ${type === 'quiz_4' ? '{ "option_text": "Choice 3", "is_correct": false },\n      { "option_text": "Choice 4", "is_correct": false }' : ''}
-    ]
+  const { topic, sourceText } = req.body || {};
+  if ((!topic || !String(topic).trim()) && (!sourceText || !String(sourceText).trim())) {
+    return res.status(400).json({ error: 'Topic prompt or source study notes are required' });
   }
-]
-Rules:
-- For 4-choice questions, provide exactly 4 distinct options with exactly one correct option.
-- For 2-choice questions, provide "True" and "False" as the two options with one marked correct.
-- Make the questions fun, educational, and clear.`;
 
   try {
-    const models = ['gemini-2.5-flash-lite', 'gemini-2.5-flash', 'gemini-flash-lite-latest'];
-    let aiRes = null;
-    let lastErrText = '';
-
-    for (const model of models) {
-      const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
-      aiRes = await fetch(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          contents: [{ parts: [{ text: prompt }] }],
-          generationConfig: {
-            temperature: 0.7,
-            responseMimeType: 'application/json'
-          }
-        })
-      });
-      if (aiRes.ok) break;
-      lastErrText = await aiRes.text();
+    const questions = await generateQuizQuestions(req.body || {}, apiKey);
+    if (!questions || questions.length === 0) {
+      return res.status(502).json({ error: 'AI returned no valid questions. Try rephrasing your prompt.' });
     }
-
-    if (!aiRes || !aiRes.ok) {
-      console.error('Gemini API call failed:', lastErrText);
-      return res.status(502).json({ error: 'AI generation service failed. Check API key.' });
-    }
-
-    const aiData = await aiRes.json();
-    let text = aiData.candidates?.[0]?.content?.parts?.[0]?.text;
-    if (!text) {
-      return res.status(500).json({ error: 'Empty response from Gemini AI' });
-    }
-
-    // Clean up potential markdown wrapper
-    text = text.trim();
-    if (text.startsWith('```json')) {
-      text = text.substring(7);
-    } else if (text.startsWith('```')) {
-      text = text.substring(3);
-    }
-    if (text.endsWith('```')) {
-      text = text.substring(0, text.length - 3);
-    }
-
-    const parsed = JSON.parse(text.trim());
-    const rawQuestions = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.questions) ? parsed.questions : []);
-
-    const qType = type === 'quiz_2' ? 'quiz_2' : 'quiz_4';
-    const questions = rawQuestions.map((q) => {
-      const rawOpts = Array.isArray(q.options) ? q.options : [];
-      const expectedLen = qType === 'quiz_2' ? 2 : 4;
-      const normalizedOpts = rawOpts.slice(0, expectedLen).map((o, idx) => ({
-        option_text: String(o.option_text || (qType === 'quiz_2' ? (idx === 0 ? 'True' : 'False') : `Choice ${idx + 1}`)),
-        is_correct: !!o.is_correct,
-        color_index: Number.isInteger(o.color_index) ? o.color_index : (qType === 'quiz_2' ? (idx === 0 ? 1 : 0) : idx)
-      }));
-      if (normalizedOpts.length > 0 && !normalizedOpts.some(o => o.is_correct)) {
-        normalizedOpts[0].is_correct = true;
-      }
-      return {
-        question_text: String(q.question_text || 'Untitled Question'),
-        type: qType,
-        time_limit: parseTimeLimit(q.time_limit),
-        points: parsePoints(q.points),
-        media_url: '',
-        options: normalizedOpts
-      };
-    });
-
-    res.json({ success: true, questions });
+    res.json({ success: true, questions, count: questions.length });
   } catch (err) {
     console.error('Error generating AI questions:', err);
-    res.status(500).json({ error: 'Failed to generate questions with AI: ' + err.message });
+    res.status(502).json({ error: 'Failed to generate questions with AI: ' + err.message });
+  }
+});
+
+// 6.5 AI Single-Question Enhance / Regenerate / Explanation / Distractors
+router.post('/ai-enhance', requireAuth, async (req, res) => {
+  if (req.user.role === 'superadmin') {
+    return res.status(403).json({ error: 'Super Admin has read-only access.' });
+  }
+  const apiKey = process.env.gemini_api_key;
+  if (!apiKey) {
+    return res.status(500).json({ error: 'Gemini API key is not configured in environment' });
+  }
+  try {
+    const result = await enhanceQuestion(req.body || {}, apiKey);
+    res.json({ success: true, ...result });
+  } catch (err) {
+    console.error('Error enhancing AI question:', err);
+    res.status(400).json({ error: err.message || 'AI enhancement failed' });
   }
 });
 

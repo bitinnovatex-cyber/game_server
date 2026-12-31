@@ -163,14 +163,14 @@ router.get('/me', requireAuth, (req, res) => {
   });
 });
 
-// 4. SUPER ADMIN: List all admin users for approval/rejection
+// 4. SUPER ADMIN: List all admin users (includes private admin_nickname visible ONLY to Super Admin)
 router.get('/users', requireAuth, requireSuperAdmin, async (req, res) => {
   try {
     const result = await db.query(
-      `SELECT id, email, role, status, created_at,
+      `SELECT id, email, admin_nickname, role, status, created_at,
               (SELECT COUNT(*)::int FROM quizzes WHERE user_id = users.id) as quiz_count
        FROM users
-       ORDER BY created_at DESC`
+       ORDER BY CASE WHEN status = 'pending' THEN 0 ELSE 1 END, created_at DESC`
     );
     res.json(result.rows);
   } catch (err) {
@@ -179,11 +179,11 @@ router.get('/users', requireAuth, requireSuperAdmin, async (req, res) => {
   }
 });
 
-// 5. SUPER ADMIN: Approve or Reject an admin user
+// 5. SUPER ADMIN: Approve or Reject an admin user (optionally assigning private admin_nickname)
 router.put('/users/:id/status', requireAuth, requireSuperAdmin, async (req, res) => {
   try {
     const { id } = req.params;
-    const { status } = req.body;
+    const { status, admin_nickname } = req.body || {};
 
     if (!UUID_REGEX.test(id)) {
       return res.status(400).json({ error: 'Invalid user ID format' });
@@ -193,13 +193,25 @@ router.put('/users/:id/status', requireAuth, requireSuperAdmin, async (req, res)
       return res.status(400).json({ error: 'Invalid status. Must be approved, rejected, or pending' });
     }
 
-    const result = await db.query(
-      `UPDATE users
-       SET status = $1, updated_at = NOW()
-       WHERE id = $2
-       RETURNING id, email, role, status`,
-      [status, id]
-    );
+    let result;
+    if (typeof admin_nickname === 'string') {
+      const cleanNick = admin_nickname.trim().slice(0, 100) || null;
+      result = await db.query(
+        `UPDATE users
+         SET status = $1, admin_nickname = $2, updated_at = NOW()
+         WHERE id = $3
+         RETURNING id, email, admin_nickname, role, status`,
+        [status, cleanNick, id]
+      );
+    } else {
+      result = await db.query(
+        `UPDATE users
+         SET status = $1, updated_at = NOW()
+         WHERE id = $2
+         RETURNING id, email, admin_nickname, role, status`,
+        [status, id]
+      );
+    }
 
     if (result.rows.length === 0) {
       return res.status(404).json({ error: 'User not found' });
@@ -215,6 +227,40 @@ router.put('/users/:id/status', requireAuth, requireSuperAdmin, async (req, res)
   } catch (err) {
     console.error('Update user status error:', err);
     res.status(500).json({ error: 'Failed to update user status' });
+  }
+});
+
+// 5.5 SUPER ADMIN: Set or update private admin_nickname (never exposed to standard users)
+router.put('/users/:id/nickname', requireAuth, requireSuperAdmin, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { admin_nickname } = req.body || {};
+
+    if (!UUID_REGEX.test(id)) {
+      return res.status(400).json({ error: 'Invalid user ID format' });
+    }
+
+    const cleanNick = typeof admin_nickname === 'string' ? (admin_nickname.trim().slice(0, 100) || null) : null;
+    const result = await db.query(
+      `UPDATE users
+       SET admin_nickname = $1, updated_at = NOW()
+       WHERE id = $2
+       RETURNING id, email, admin_nickname, role, status`,
+      [cleanNick, id]
+    );
+
+    if (result.rows.length === 0) {
+      return res.status(404).json({ error: 'User not found' });
+    }
+
+    res.json({
+      success: true,
+      message: 'Private nickname updated',
+      user: result.rows[0]
+    });
+  } catch (err) {
+    console.error('Update user nickname error:', err);
+    res.status(500).json({ error: 'Failed to update nickname' });
   }
 });
 
@@ -255,7 +301,7 @@ router.put('/change-password', requireAuth, async (req, res) => {
 // 7. SUPER ADMIN: Create an admin user directly
 router.post('/users', requireAuth, requireSuperAdmin, async (req, res) => {
   try {
-    const { email, password, status = 'approved' } = req.body || {};
+    const { email, password, status = 'approved', admin_nickname } = req.body || {};
     if (typeof email !== 'string' || !email.trim() || email.trim().length > 255 || !EMAIL_REGEX.test(email.trim())) {
       return res.status(400).json({ error: 'A valid email address is required' });
     }
@@ -277,12 +323,13 @@ router.post('/users', requireAuth, requireSuperAdmin, async (req, res) => {
       return res.status(409).json({ error: 'An account with this email already exists' });
     }
 
+    const cleanNick = typeof admin_nickname === 'string' ? (admin_nickname.trim().slice(0, 100) || null) : null;
     const passwordHash = await bcrypt.hash(password, 10);
     const result = await db.query(
-      `INSERT INTO users (email, password_hash, role, status)
-       VALUES ($1, $2, 'admin', $3)
-       RETURNING id, email, role, status, created_at`,
-      [cleanEmail, passwordHash, status]
+      `INSERT INTO users (email, password_hash, role, status, admin_nickname)
+       VALUES ($1, $2, 'admin', $3, $4)
+       RETURNING id, email, admin_nickname, role, status, created_at`,
+      [cleanEmail, passwordHash, status, cleanNick]
     );
 
     res.status(201).json({
